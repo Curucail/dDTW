@@ -12,7 +12,7 @@
 #define CHECK_CUDA(x) TORCH_CHECK(x.is_cuda(), #x " must be a CUDA tensor")
 #define CHECK_FLOAT(x) TORCH_CHECK(x.scalar_type() == at::kFloat, #x " must be float32")
 #define CHECK_INT32(x) TORCH_CHECK(x.scalar_type() == at::kInt, #x " must be int32")
-#define CHECK_INT16(x) TORCH_CHECK(x.scalar_type() == at::kShort, #x " must be int16")
+#define CHECK_INTEGER(x) TORCH_CHECK(at::isIntegralType(x.scalar_type(), /*includeBool=*/false), #x " must be an integer tensor")
 
 namespace {
 
@@ -449,9 +449,9 @@ __global__ void ctc_structure_kernel(const int64_t* __restrict__ targets,
                                      const int64_t* __restrict__ list_N,
                                      const int64_t* __restrict__ list_M,
                                      float* __restrict__ Y_e,
-                                     int16_t* __restrict__ list_M_e,
-                                     int16_t* __restrict__ B_start,
-                                     int16_t* __restrict__ B_end,
+                                     int32_t* __restrict__ list_M_e,
+                                     int32_t* __restrict__ B_start,
+                                     int32_t* __restrict__ B_end,
                                      int64_t total,
                                      int M,
                                      int M_e,
@@ -472,10 +472,10 @@ __global__ void ctc_structure_kernel(const int64_t* __restrict__ targets,
     }
 
     if (m_e == 0) {
-        int16_t last_n = static_cast<int16_t>(list_N[b] - 1);
-        int16_t last_blank = static_cast<int16_t>(2 * target_length);
+        int32_t last_n = static_cast<int32_t>(list_N[b] - 1);
+        int32_t last_blank = static_cast<int32_t>(2 * target_length);
 
-        list_M_e[b] = static_cast<int16_t>(2 * target_length + 1);
+        list_M_e[b] = static_cast<int32_t>(2 * target_length + 1);
 
         int boundary_offset = b * 4;
         B_start[boundary_offset] = 0;
@@ -486,15 +486,15 @@ __global__ void ctc_structure_kernel(const int64_t* __restrict__ targets,
         B_end[boundary_offset] = last_n;
         B_end[boundary_offset + 1] = last_blank;
         B_end[boundary_offset + 2] = last_n;
-        B_end[boundary_offset + 3] = static_cast<int16_t>(last_blank - 1);
+        B_end[boundary_offset + 3] = static_cast<int32_t>(last_blank - 1);
     }
 }
 
 __global__ void subseq_initialize_kernel(const int64_t* __restrict__ list_N,
                                          const int64_t* __restrict__ list_M,
                                          const float* __restrict__ global_step_weights,
-                                         int16_t* __restrict__ B_start,
-                                         int16_t* __restrict__ B_end,
+                                         int32_t* __restrict__ B_start,
+                                         int32_t* __restrict__ B_end,
                                          float* __restrict__ start_penalty,
                                          float* __restrict__ end_penalty,
                                          int32_t* __restrict__ num_conditions,
@@ -552,10 +552,10 @@ __global__ void subseq_initialize_kernel(const int64_t* __restrict__ list_N,
     }
 
     int64_t boundary_offset = idx * 2;
-    B_start[boundary_offset] = static_cast<int16_t>(n_start);
-    B_start[boundary_offset + 1] = static_cast<int16_t>(m_start);
-    B_end[boundary_offset] = static_cast<int16_t>(n_end);
-    B_end[boundary_offset + 1] = static_cast<int16_t>(m_end);
+    B_start[boundary_offset] = static_cast<int32_t>(n_start);
+    B_start[boundary_offset + 1] = static_cast<int32_t>(m_start);
+    B_end[boundary_offset] = static_cast<int32_t>(n_end);
+    B_end[boundary_offset + 1] = static_cast<int32_t>(m_end);
     start_penalty[idx] = start_weight;
     end_penalty[idx] = end_weight;
 }
@@ -719,8 +719,8 @@ __device__ __forceinline__ int find_condition(const int64_t* __restrict__ keys, 
 // Keys of the boundary conditions [B, K, 2], one thread per condition. Unused conditions (i >= num_conditions[b])
 // and, with check_range, conditions outside the active lengths get key INT64_MAX: they sort to the end and
 // match no cell.
-__global__ void condition_keys_kernel(const int16_t* __restrict__ conditions, const int32_t* __restrict__ num_conditions,
-                                      const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
+__global__ void condition_keys_kernel(const int32_t* __restrict__ conditions, const int32_t* __restrict__ num_conditions,
+                                      const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M,
                                       int64_t* __restrict__ keys, int B, int K, int M, bool check_range) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<int64_t>(B) * K) return;
@@ -847,7 +847,7 @@ template <int MF, int NS>
 __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __restrict__ D, StepWeights W,
         const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
-        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int N, int M,
+        const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
         int tile, int tile_diag, int first_tile_row) {
     extern __shared__ float shared[];
     const TilePosition pos(tile, tile_diag, first_tile_row);
@@ -948,7 +948,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
         const float* __restrict__ end_grads, int max_end, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
-        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int N, int M,
+        const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
         int tile, int tile_diag, int first_tile_row) {
     extern __shared__ float shared[];
     const TilePosition pos(tile, tile_diag, first_tile_row);
@@ -1063,7 +1063,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
 // Cost and gradients of the end conditions of batch item blockIdx.x (single thread). With more than MAX_STEPS
 // end conditions, only the costs; endpoint_min_large_kernel computes the minimum.
 __global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float* __restrict__ D,
-                                        const int16_t* __restrict__ B_end,
+                                        const int32_t* __restrict__ B_end,
                                         const float* __restrict__ W_end, float* __restrict__ cost_end,
                                         float* __restrict__ grad_end, float* __restrict__ cost_out,
                                         float gamma, int min_func, const int32_t* __restrict__ num_end_conditions,
@@ -1239,8 +1239,8 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
 
 // Cell (b, n, m) of thread idx in a grid over all B * N * M cells (idx < B * N * M); false outside the active
 // lengths.
-__device__ __forceinline__ bool cell_of_thread(int64_t idx, int N, int M, const int16_t* __restrict__ list_N,
-                                               const int16_t* __restrict__ list_M, int& b, int& n, int& m) {
+__device__ __forceinline__ bool cell_of_thread(int64_t idx, int N, int M, const int32_t* __restrict__ list_N,
+                                               const int32_t* __restrict__ list_M, int& b, int& n, int& m) {
     m = static_cast<int>(idx % M);
     n = static_cast<int>((idx / M) % N);
     b = static_cast<int>(idx / (static_cast<int64_t>(N) * M));
@@ -1251,7 +1251,7 @@ __device__ __forceinline__ bool cell_of_thread(int64_t idx, int N, int M, const 
 __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
-        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int B, int N, int M) {
+        const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int B, int N, int M) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int b, n, m;
     if (idx >= static_cast<int64_t>(B) * N * M || !cell_of_thread(idx, N, M, list_N, list_M, b, n, m)) return;
@@ -1266,7 +1266,7 @@ template <int MF, int NS>
 __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, const float* __restrict__ grad_output,
         const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
         const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
-        float gamma, int min_func, const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
+        float gamma, int min_func, const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M,
         int B, int N, int M) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<int64_t>(B) * N * M) return;
@@ -1378,10 +1378,10 @@ std::vector<torch::Tensor> ctc_initialize_cuda(torch::Tensor X,
     int M_e = 2 * M + 1;
     auto W = torch::empty({B, N, M_e, 3}, X.options());
     auto Y_e = torch::zeros({B, M_e, D}, X.options());
-    auto int16_options = targets.options().dtype(torch::kInt16);
-    auto list_M_e = torch::empty({B}, int16_options);
-    auto B_start = torch::empty({B, 2, 2}, int16_options);
-    auto B_end = torch::empty({B, 2, 2}, int16_options);
+    auto int32_options = targets.options().dtype(torch::kInt32);
+    auto list_M_e = torch::empty({B}, int32_options);
+    auto B_start = torch::empty({B, 2, 2}, int32_options);
+    auto B_end = torch::empty({B, 2, 2}, int32_options);
     int64_t weights_total = W.numel();
     int64_t structure_total = static_cast<int64_t>(B) * M_e;
 
@@ -1390,7 +1390,7 @@ std::vector<torch::Tensor> ctc_initialize_cuda(torch::Tensor X,
         static_cast<float>(blank_penalty), W.data_ptr<float>(), weights_total, N, M, M_e);
     ctc_structure_kernel<<<ceil_div(structure_total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         targets.data_ptr<int64_t>(), list_N.data_ptr<int64_t>(), list_M.data_ptr<int64_t>(),
-        Y_e.data_ptr<float>(), list_M_e.data_ptr<int16_t>(), B_start.data_ptr<int16_t>(), B_end.data_ptr<int16_t>(),
+        Y_e.data_ptr<float>(), list_M_e.data_ptr<int32_t>(), B_start.data_ptr<int32_t>(), B_end.data_ptr<int32_t>(),
         structure_total, M, M_e, D, static_cast<int>(blank_index));
     return {W, Y_e, list_M_e, B_start, B_end};
 }
@@ -1421,9 +1421,9 @@ std::vector<torch::Tensor> subseq_initialize_cuda(torch::Tensor list_N,
     int max_x_conditions = sub_X && N_max > 2 ? static_cast<int>(N_max - 2) : 0;
     int max_y_conditions = sub_Y && M_max > 2 ? static_cast<int>(M_max - 2) : 0;
     int max_conditions = 1 + max_x_conditions + max_y_conditions;
-    auto int16_options = list_N.options().dtype(torch::kInt16);
-    auto B_start = torch::empty({B, max_conditions, 2}, int16_options);
-    auto B_end = torch::empty({B, max_conditions, 2}, int16_options);
+    auto int32_options = list_N.options().dtype(torch::kInt32);
+    auto B_start = torch::empty({B, max_conditions, 2}, int32_options);
+    auto B_end = torch::empty({B, max_conditions, 2}, int32_options);
     auto start_penalty = torch::empty({B, max_conditions}, global_step_weights.options());
     auto end_penalty = torch::empty({B, max_conditions}, global_step_weights.options());
     auto num_conditions = torch::empty({B}, list_N.options().dtype(torch::kInt32));
@@ -1431,7 +1431,7 @@ std::vector<torch::Tensor> subseq_initialize_cuda(torch::Tensor list_N,
 
     subseq_initialize_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         list_N.data_ptr<int64_t>(), list_M.data_ptr<int64_t>(), global_step_weights.data_ptr<float>(),
-        B_start.data_ptr<int16_t>(), B_end.data_ptr<int16_t>(), start_penalty.data_ptr<float>(),
+        B_start.data_ptr<int32_t>(), B_end.data_ptr<int32_t>(), start_penalty.data_ptr<float>(),
         end_penalty.data_ptr<float>(), num_conditions.data_ptr<int32_t>(), total, max_conditions,
         sub_X, sub_Y, compensate_subseq);
     return {B_start, B_end, start_penalty, end_penalty, num_conditions};
@@ -1489,8 +1489,8 @@ std::pair<torch::Tensor, torch::Tensor> sorted_condition_keys(const torch::Tenso
     int64_t total = static_cast<int64_t>(B) * K;
     if (total > 0) {
         condition_keys_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-            conditions.data_ptr<int16_t>(), num_conditions.data_ptr<int32_t>(), list_N.data_ptr<int16_t>(),
-            list_M.data_ptr<int16_t>(), keys.data_ptr<int64_t>(), B, K, M, check_range);
+            conditions.data_ptr<int32_t>(), num_conditions.data_ptr<int32_t>(), list_N.data_ptr<int32_t>(),
+            list_M.data_ptr<int32_t>(), keys.data_ptr<int64_t>(), B, K, M, check_range);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     if (K <= 1) {
@@ -1584,6 +1584,8 @@ template <typename Launch>
 void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, bool programmatic_ok, Launch launch) {
     int tiles_N = ceil_div(N, tile);
     int tiles_M = ceil_div(M, tile);
+    // the tiles of an anti-diagonal are on gridDim.y (see TilePosition)
+    TORCH_CHECK(std::min(tiles_N, tiles_M) <= 65535, "min(N, M) / tile_size must be at most 65535");
     int num_diags = tiles_N + tiles_M - 1;
     for (int k = 0; k < num_diags; ++k) {
         int tile_diag = reverse ? num_diags - 1 - k : k;
@@ -1622,12 +1624,15 @@ StepWeights make_step_weights(const torch::Tensor& W, int B, int N, int M, int S
     return StepWeights{W.data_ptr<float>(), W.stride(0), W.stride(1), W.stride(2), W.stride(3)};
 }
 
-void check_lengths(const torch::Tensor& list_N, const torch::Tensor& list_M, int B, int N, int M) {
-    CHECK_CUDA(list_N); CHECK_CUDA(list_M); CHECK_INT16(list_N); CHECK_INT16(list_M);
+void check_lengths(const torch::Tensor& list_N, const torch::Tensor& list_M, int B) {
+    CHECK_CUDA(list_N); CHECK_CUDA(list_M);
     TORCH_CHECK(list_N.numel() == B && list_M.numel() == B, "list_N and list_M must have shape [B]");
-    // lengths and boundary conditions are int16
-    TORCH_CHECK(N <= std::numeric_limits<int16_t>::max() && M <= std::numeric_limits<int16_t>::max(),
-                "dDTW supports sequence lengths up to ", std::numeric_limits<int16_t>::max());
+}
+
+// Lengths and boundary conditions as the kernels read them: contiguous int32. Any integer dtype is accepted
+// (int16 was required before, which limited the sequence lengths to 32767).
+torch::Tensor as_index_tensor(const torch::Tensor& t) {
+    return t.to(torch::kInt32).contiguous();
 }
 
 }  // namespace
@@ -1650,15 +1655,16 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     CHECK_CUDA(C); CHECK_CUDA(B_start); CHECK_CUDA(B_end); CHECK_CUDA(num_start_conditions); CHECK_CUDA(num_end_conditions);
     CHECK_CUDA(W_start); CHECK_CUDA(W_end);
     CHECK_FLOAT(C); CHECK_FLOAT(W_start); CHECK_FLOAT(W_end);
-    CHECK_INT16(B_start); CHECK_INT16(B_end); CHECK_INT32(num_start_conditions); CHECK_INT32(num_end_conditions);
+    CHECK_INTEGER(B_start); CHECK_INTEGER(B_end); CHECK_INTEGER(list_N); CHECK_INTEGER(list_M);
+    CHECK_INT32(num_start_conditions); CHECK_INT32(num_end_conditions);
     TORCH_CHECK(C.dim() == 3, "C must have shape [B, N, M]");
     const at::cuda::OptionalCUDAGuard device_guard(C.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     C = C.contiguous();
-    list_N = list_N.contiguous();
-    list_M = list_M.contiguous();
-    B_start = B_start.contiguous();
-    B_end = B_end.contiguous();
+    list_N = as_index_tensor(list_N);
+    list_M = as_index_tensor(list_M);
+    B_start = as_index_tensor(B_start);
+    B_end = as_index_tensor(B_end);
     num_start_conditions = num_start_conditions.contiguous();
     num_end_conditions = num_end_conditions.contiguous();
     W_end = W_end.contiguous();
@@ -1666,7 +1672,7 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     int B = C.size(0), N = C.size(1), M = C.size(2);
     int max_start = B_start.size(1);
     int max_end = B_end.size(1);
-    check_lengths(list_N, list_M, B, N, M);
+    check_lengths(list_N, list_M, B);
     Steps steps = make_steps(step_sizes);
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
     TORCH_CHECK(max_end <= MAX_STEPS || min_func != MINFUNC_SPARSEMIN,
@@ -1695,11 +1701,11 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
             launch_kernel(ddtw_forward_tile_kernel<MF, NS>, grid, cfg.threads, cfg.forward_bytes, stream, pdl,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-                list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first);
         });
     });
     ddtw_forward_end_kernel<<<B, 1, 0, stream>>>(
-        C.data_ptr<float>(), D.data_ptr<float>(), B_end.data_ptr<int16_t>(),
+        C.data_ptr<float>(), D.data_ptr<float>(), B_end.data_ptr<int32_t>(),
         W_end.data_ptr<float>(), cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
         gamma_f, min_func_i, num_end_conditions.data_ptr<int32_t>(), N, M, max_end);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1719,7 +1725,7 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
         ddtw_local_G_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
             G.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps,
             start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
+            list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), B, N, M);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {cost_out, D, start_keys, start_weights, end_keys, end_grads, G};
@@ -1752,13 +1758,14 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
     end_keys = end_keys.contiguous();
     end_grads = end_grads.contiguous();
     grad_output = grad_output.contiguous();
-    list_N = list_N.contiguous();
-    list_M = list_M.contiguous();
+    CHECK_INTEGER(list_N); CHECK_INTEGER(list_M);
+    list_N = as_index_tensor(list_N);
+    list_M = as_index_tensor(list_M);
 
     int B = C.size(0), N = C.size(1), M = C.size(2);
     int max_start = start_keys.size(1);
     int max_end = end_keys.size(1);
-    check_lengths(list_N, list_M, B, N, M);
+    check_lengths(list_N, list_M, B);
     Steps steps = make_steps(step_sizes);
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
     float gamma_f = static_cast<float>(gamma);
@@ -1801,7 +1808,7 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
                 E.data_ptr<float>(), strips, grad_output.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-                list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first);
         });
 
         if (fused) return;
@@ -1812,7 +1819,7 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
         ddtw_backward_finalize_kernel<MF, NS><<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
             E.data_ptr<float>(), grad_output.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights,
             steps, start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
+            list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), B, N, M);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return {E, E_copy};  // grad_C, E

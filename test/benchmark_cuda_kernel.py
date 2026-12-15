@@ -38,12 +38,12 @@ def untiled_backend():
 def make_inputs(B, N, M):
     device = "cuda"
     C = torch.rand(B, N, M, device=device, requires_grad=True)
-    steps = torch.tensor([[1, 0], [0, 1], [1, 1]], dtype=torch.int16, device=device)
+    steps = torch.tensor([[1, 0], [0, 1], [1, 1]], dtype=torch.int32, device=device)
     W = torch.ones(3, device=device).expand(B, N, M, -1)
-    list_N = torch.full((B,), N, dtype=torch.int16, device=device)
-    list_M = torch.full((B,), M, dtype=torch.int16, device=device)
-    B_start = torch.zeros(B, 1, 2, dtype=torch.int16, device=device)
-    B_end = torch.tensor([[[N - 1, M - 1]]] * B, dtype=torch.int16, device=device)
+    list_N = torch.full((B,), N, dtype=torch.int32, device=device)
+    list_M = torch.full((B,), M, dtype=torch.int32, device=device)
+    B_start = torch.zeros(B, 1, 2, dtype=torch.int32, device=device)
+    B_end = torch.tensor([[[N - 1, M - 1]]] * B, dtype=torch.int32, device=device)
     ones = torch.ones(B, dtype=torch.int32, device=device)
     rest = (steps, W, list_N, list_M, B_start, B_end, ones, ones,
             torch.ones(B, 1, device=device), torch.zeros(B, 1, device=device))

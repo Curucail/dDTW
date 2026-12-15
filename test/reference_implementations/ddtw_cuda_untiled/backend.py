@@ -91,6 +91,9 @@ class UntiledCudaBackend(Function):
     ):
         ext = get_extension()
         gamma_value = float(gamma.item())
+        # this kernel reads step sizes, lengths and boundary conditions as int16; the front-end now passes int32
+        step_sizes, list_N, list_M, B_start, B_end = (t.to(torch.int16)
+                                                      for t in (step_sizes, list_N, list_M, B_start, B_end))
 
         cost_out, G, K, GE, D, C_start = ext.ddtw_forward(
             C,

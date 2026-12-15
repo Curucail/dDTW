@@ -348,11 +348,47 @@ def test_batch_larger_than_grid_y_limit():
     assert bitwise_equal(result["cost"], reference["cost"]) and bitwise_equal(result["grad"], reference["grad"])
 
 
-def test_sequence_longer_than_int16_is_rejected():
-    # lengths and boundary conditions are int16: longer sequences must raise, not wrap around
-    model = dDTW(backend="cuda_cpp")
-    with pytest.raises(RuntimeError):
-        model(C=torch.rand(1, 2, 32768, device="cuda"))
+@pytest.mark.parametrize("case", ["1x3x40000", "1x40000x3", "varlen", "subSDTW"])
+def test_sequences_longer_than_int16(case):
+    # lengths and boundary conditions are int32 (they were int16, which limited them to 32767)
+    torch.manual_seed(16)
+    if case == "subSDTW":
+        make_model = functools.partial(subSDTW, gamma=0.5, normalization="none")
+        inputs = {"C": torch.rand(2, 5, 40000), "list_M": torch.tensor([40000, 33000])}
+    elif case == "varlen":
+        make_model = dtw_model("softmin", 1.0)
+        inputs = {"C": torch.rand(2, 4, 40000), "list_N": torch.tensor([4, 3]), "list_M": torch.tensor([40000, 32800])}
+    else:
+        B, N, M = (int(v) for v in case.split("x"))
+        make_model = dtw_model("softmin", 1.0)
+        inputs = {"C": torch.rand(B, N, M)}
+    result = run(make_model, inputs, "tiled")
+    reference = run(make_model, inputs, "numba")
+    assert relative_error(result["cost"], reference["cost"]) < 1e-5
+    assert relative_error(result["grad"], reference["grad"]) < 1e-3
+
+
+def test_core_accepts_int16_index_tensors():
+    # callers of the autograd function that still pass int16 lengths and conditions get the same results
+    torch.manual_seed(17)
+    B, N, M = 3, 40, 50
+    C = torch.rand(B, N, M, device="cuda")
+    outputs = []
+    for dtype in (torch.int16, torch.int32, torch.int64):
+        steps = torch.tensor([[1, 0], [0, 1], [1, 1]], dtype=dtype, device="cuda")
+        W = torch.ones(3, device="cuda").expand(B, N, M, -1)
+        list_N = torch.tensor([40, 31, 7], dtype=dtype, device="cuda")
+        list_M = torch.tensor([50, 12, 50], dtype=dtype, device="cuda")
+        B_start = torch.zeros(B, 1, 2, dtype=dtype, device="cuda")
+        B_end = torch.stack([list_N - 1, list_M - 1], -1)[:, None]
+        ones = torch.ones(B, dtype=torch.int32, device="cuda")
+        c = C.clone().requires_grad_()
+        cost = TiledBackend.apply(c, 1, torch.tensor(0.5), steps, W, list_N, list_M, B_start, B_end, ones, ones,
+                                  torch.ones(B, 1, device="cuda"), torch.zeros(B, 1, device="cuda"), False)
+        cost.sum().backward()
+        outputs.append((cost.detach(), c.grad))
+    for cost, grad in outputs[1:]:
+        assert bitwise_equal(cost, outputs[0][0]) and bitwise_equal(grad, outputs[0][1])
 
 
 @pytest.mark.slow

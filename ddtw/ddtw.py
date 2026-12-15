@@ -200,7 +200,7 @@ class dDTW(torch.nn.Module):
 
         self.gamma = torch.tensor([gamma], device=self.device, dtype=self.dtype_float, requires_grad=False)
 
-        self.step_sizes = torch.tensor(step_sizes, device=self.device, dtype=torch.int16, requires_grad=False)
+        self.step_sizes = torch.tensor(step_sizes, device=self.device, dtype=torch.int32, requires_grad=False)
         if self.step_sizes.dim() != 2 or self.step_sizes.shape[1] != 2:
             raise ValueError("step_sizes must have shape (num_steps, 2)")
 
@@ -234,7 +234,7 @@ class dDTW(torch.nn.Module):
                 raise ValueError("num_conditions must have shape (B,)")
 
         if boundary_conditions is None:
-            boundary_tensor = default_boundary.to(device=self.device, dtype=torch.int16)
+            boundary_tensor = default_boundary.to(device=self.device, dtype=torch.int32)
             if num_conditions is None:
                 num_conditions = torch.ones(B, device=self.device, dtype=torch.int32, requires_grad=False)
         elif isinstance(boundary_conditions, torch.Tensor):
@@ -244,7 +244,7 @@ class dDTW(torch.nn.Module):
                 raise ValueError("boundary_conditions batch dimension must match the cost matrix batch size")
             if boundary_conditions.shape[2] != 2:
                 raise ValueError("boundary_conditions must store two indices per condition")
-            boundary_tensor = boundary_conditions.detach().to(device=self.device, dtype=torch.int16)
+            boundary_tensor = boundary_conditions.detach().to(device=self.device, dtype=torch.int32)
             if num_conditions is None:
                 if penalties is not None and not isinstance(penalties, torch.Tensor):
                     num_conditions = torch.as_tensor([len(batch_penalties) for batch_penalties in penalties],
@@ -271,7 +271,7 @@ class dDTW(torch.nn.Module):
                 batch_conditions.extend([[0, 0] for _ in range(max_conditions - len(batch_conditions))])
                 padded_conditions.append(batch_conditions)
 
-            boundary_tensor = torch.as_tensor(padded_conditions, device=self.device, dtype=torch.int16)
+            boundary_tensor = torch.as_tensor(padded_conditions, device=self.device, dtype=torch.int32)
             num_conditions = torch.as_tensor(num_conditions_list, device=self.device, dtype=torch.int32)
 
         max_conditions = boundary_tensor.shape[1]
@@ -387,19 +387,19 @@ class dDTW(torch.nn.Module):
 
         # sequence lengths ################################################################################
         if list_N is None:
-            self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int16, requires_grad=False)
+            self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int32, requires_grad=False)
         else:
-            self.list_N = self._as_fixed_tensor(list_N, torch.int16)
+            self.list_N = self._as_fixed_tensor(list_N, torch.int32)
 
         if list_M is None:
-            self.list_M = torch.full((B,), M, device=self.device, dtype=torch.int16, requires_grad=False)
+            self.list_M = torch.full((B,), M, device=self.device, dtype=torch.int32, requires_grad=False)
         else:
-            self.list_M = self._as_fixed_tensor(list_M, torch.int16)
+            self.list_M = self._as_fixed_tensor(list_M, torch.int32)
         ####################################################################################################
 
         
         # boundary conditions ##############################################################################
-        default_B_start = torch.zeros((B, 1, 2), device=self.device, dtype=torch.int16, requires_grad=False)
+        default_B_start = torch.zeros((B, 1, 2), device=self.device, dtype=torch.int32, requires_grad=False)
         default_B_end = torch.stack((self.list_N - 1, self.list_M - 1), dim=-1).unsqueeze(1)
 
         self.B_start, self.num_start_conditions, self.W_start = self._prepare_boundary_conditions(
