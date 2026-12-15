@@ -17,7 +17,7 @@
 namespace {
 
 constexpr int THREADS_PER_BLOCK = 256;
-constexpr int STAGED_THREADS = 128;  // max threads per block of the dDTW tile kernels
+constexpr int TILE_THREADS = 128;  // max threads per block of the dDTW tile kernels
 constexpr size_t MAX_SHARED_BYTES = 48 * 1024;  // default limit of dynamic shared memory per block
 constexpr int MAX_STEPS = 32;
 constexpr int MINFUNC_SOFTMIN = 1;
@@ -1128,10 +1128,10 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
     }
 }
 
-// Cell index (b, n, m) of thread idx in a grid over all B * N * M cells; false outside the active lengths.
-__device__ __forceinline__ bool cell_of_thread(int64_t idx, int B, int N, int M, const int16_t* __restrict__ list_N,
+// Cell (b, n, m) of thread idx in a grid over all B * N * M cells (idx < B * N * M); false outside the active
+// lengths.
+__device__ __forceinline__ bool cell_of_thread(int64_t idx, int N, int M, const int16_t* __restrict__ list_N,
                                                const int16_t* __restrict__ list_M, int& b, int& n, int& m) {
-    if (idx >= static_cast<int64_t>(B) * N * M) return false;
     m = static_cast<int>(idx % M);
     n = static_cast<int>((idx / M) % N);
     b = static_cast<int>(idx / (static_cast<int64_t>(N) * M));
@@ -1143,22 +1143,29 @@ __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restri
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
         const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int B, int N, int M) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int b, n, m;
-    if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
+    if (idx >= static_cast<int64_t>(B) * N * M || !cell_of_thread(idx, N, M, list_N, list_M, b, n, m)) return;
     float grads[MAX_STEPS];
     ddtw_local_min<0, MAX_STEPS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
     G[idx3(b, n, m, N, M)] = ddtw_local_G(b, n, m, W, grads, steps.S);
 }
 
-// grad_C = grad_output * E * G, in place in the buffer that holds E after the backward recursion.
+// grad_C = grad_output * E * G, in place in the buffer that holds E after the backward recursion; 0 outside the
+// active lengths (where the recursion leaves E uninitialized).
 template <int MF, int NS>
 __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, const float* __restrict__ grad_output,
         const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
         const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
         float gamma, int min_func, const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
         int B, int N, int M) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<int64_t>(B) * N * M) return;
     int b, n, m;
-    if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
+    if (!cell_of_thread(idx, N, M, list_N, list_M, b, n, m)) {
+        E_to_grad_C[idx] = 0.0f;
+        return;
+    }
     float grads[NS];
     ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
     float e = E_to_grad_C[idx3(b, n, m, N, M)];
@@ -1417,7 +1424,7 @@ TileConfig tile_config(int64_t tile_size, const Steps& steps) {
         cfg.backward_bytes = region * (steps.S + 1) * sizeof(float);
         if (std::max(cfg.forward_bytes, cfg.backward_bytes) <= MAX_SHARED_BYTES) {
             // phase 1 is parallel over the tile and halo cells: up to one thread per cell, at least tile
-            cfg.threads = std::max(cfg.tile, std::min(STAGED_THREADS, 32 * ceil_div(static_cast<int64_t>(region), 32)));
+            cfg.threads = std::max(cfg.tile, std::min(TILE_THREADS, 32 * ceil_div(static_cast<int64_t>(region), 32)));
             return cfg;
         }
         TORCH_CHECK(cfg.tile > 1, "step sizes too large for the shared memory of the dDTW kernels");
@@ -1608,7 +1615,8 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
     float gamma_f = static_cast<float>(gamma);
     int min_func_i = static_cast<int>(min_func);
-    auto E = torch::zeros_like(C);  // E during the recursion, grad_C after ddtw_backward_finalize_kernel
+    // E during the recursion (only the active cells are written), grad_C after ddtw_backward_finalize_kernel
+    auto E = store_E ? torch::zeros_like(C) : torch::empty_like(C);
 
     auto cfg = tile_config(tile_size, steps);
     torch::Tensor E_copy;  // only for store_debug
