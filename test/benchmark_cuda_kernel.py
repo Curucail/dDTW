@@ -83,7 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--shapes", help="comma-separated BxNxM, e.g. 1x1024x1024,32x256x256")
     parser.add_argument("--min-function", default="softmin", choices=list(MIN_FUNCTIONS))
-    parser.add_argument("--tile", type=int, help="tile size of the tiled kernels (default: auto)")
+    parser.add_argument("--tile", type=int, help="tile size of the tiled kernels (default: 16)")
     parser.add_argument("--no-reference", action="store_true", help="skip the untiled reference kernel")
     parser.add_argument("--out", help="write the results as JSON")
     args = parser.parse_args()

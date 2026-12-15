@@ -114,21 +114,6 @@ def compute_subseq_initialization(
     )
 
 
-def _auto_tile_size(B, N, M, device):
-    """Tile size for the CUDA wavefront kernels.
-
-    The smallest tile from (8, 16, 32) for which one anti-diagonal of tiles has at most ~24 blocks per SM
-    (B * min(N, M) / tile blocks): small tiles give parallelism for long sequences and small batches,
-    larger tiles avoid too many tiny blocks when the batch already fills the GPU. Tiles of 4 were slower
-    in all measured cases.
-    """
-    max_blocks = 24 * torch.cuda.get_device_properties(device).multi_processor_count
-    for tile in (8, 16):
-        if B * min(N, M) / tile <= max_blocks:
-            return tile
-    return 32
-
-
 def _dense_from_keys(keys, values, shape, fill):
     """Dense [B, N, M] matrix from sparse boundary conditions (sorted keys n * M + m per batch item, as returned
     by the forward kernel). Of duplicate keys, the last one is used, as in the kernels."""
@@ -152,10 +137,12 @@ def _dense_boundary_matrices(C, start_keys, start_weights, end_keys, end_grads):
 
 
 class _backend_CUDA_CPP(Function):
-    # tiled wavefront with tiles of tile_size x tile_size cells (one block per tile); "auto": chosen per call
-    # by _auto_tile_size. Tiles whose shared memory exceeds 48 KB (large tiles or steps) are halved.
-    # All settings give bit-identical results.
-    tile_size = "auto"
+    # tiled wavefront with tiles of tile_size x tile_size cells (one block per tile). Whatever the tile size, the
+    # chain of dependent wavefront steps is about 2 (N + M) long: larger tiles need fewer launches but give fewer
+    # blocks per launch and more shared memory per block, smaller tiles the opposite. 16 is a middle value
+    # (about 6 KB of shared memory with the default steps). Tiles whose shared memory exceeds 48 KB (large tiles or
+    # steps) are halved. All tile sizes give bit-identical results.
+    tile_size = 16
     C_matrix = None
     D_matrix = None
     E_matrix = None
@@ -184,9 +171,7 @@ class _backend_CUDA_CPP(Function):
     ):
         ext = get_extension()
         gamma_value = float(gamma.item())
-        tile_size = _backend_CUDA_CPP.tile_size
-        if tile_size == "auto":
-            tile_size = _auto_tile_size(*C.shape, C.device)
+        tile_size = int(_backend_CUDA_CPP.tile_size)
         ctx.tile_size = tile_size
         # the kernels need the step sizes on the host; copy once here, not again in backward
         step_sizes = step_sizes.cpu()
