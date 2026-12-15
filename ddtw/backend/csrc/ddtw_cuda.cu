@@ -305,64 +305,98 @@ __device__ __forceinline__ float local_min_t(float (&d)[NS], int n, float gamma,
     }
 }
 
-__global__ void mse_cost_forward_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                        float* __restrict__ C, int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int m = idx % M;
-    int tmp = idx / M;
-    int n = tmp % N;
-    int b = tmp / N;
-    float cost = 0.0f;
-    for (int d = 0; d < D; ++d) {
-        for (int q = 0; q < Q; ++q) {
-            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-            float diff = X[xidx] - Y[yidx];
-            cost += diff * diff;
-        }
+// ---------------------------------------------------------------------------------------------------------
+// Local costs between all pairs of frames: C[b, n, m] = sum over the K = D * Q features of a term of
+// x[b, n, k] and y[b, m, k], and the gradients of X and Y from grad_C.
+//
+// Both directions are contractions like a matrix product, computed like one: a block of 256 threads owns a
+// tile of the output (64 x 64 in the forward), loads the frames (and grad_C) it needs in chunks of 16 into
+// shared memory, so that each value read from global memory is used many times, and each thread keeps 16
+// outputs in registers (rows ty + 16 r, columns tx + 16 c, so that neighbouring threads read neighbouring
+// words). One thread per output, as before, read Y with a stride of K floats and reused nothing.
+// The terms are evaluated directly (MSE as squared differences, not |x|^2 + |y|^2 - 2 x.y, which cancels).
+// ---------------------------------------------------------------------------------------------------------
+
+enum PairCost { PAIR_MSE = 0, PAIR_CTC = 1, PAIR_BCE = 2 };
+
+constexpr int PAIR_TILE = 64;    // rows and columns of an output tile
+constexpr int PAIR_CHUNK = 16;   // features (forward) or frames (backward) per shared-memory chunk
+constexpr int PAIR_THREADS = 256;
+
+// Loads rows [row0, row0 + 64) x columns [col0, col0 + 16) of a row-major (rows x cols) matrix, transposed,
+// into dst[16][65]; zero outside the matrix.
+__device__ __forceinline__ void load_rows_transposed(float (*dst)[PAIR_TILE + 1], const float* __restrict__ src,
+                                                     int rows, int cols, int row0, int col0) {
+    for (int e = threadIdx.x; e < PAIR_TILE * PAIR_CHUNK; e += PAIR_THREADS) {
+        int r = e / PAIR_CHUNK, c = e % PAIR_CHUNK;
+        int row = row0 + r, col = col0 + c;
+        dst[c][r] = (row < rows && col < cols) ? src[static_cast<int64_t>(row) * cols + col] : 0.0f;
     }
-    C[idx] = cost;
 }
 
-__global__ void bce_cost_forward_kernel(const float* __restrict__ logX, const float* __restrict__ log1minusX,
-                                        const float* __restrict__ Y, float* __restrict__ C,
-                                        int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int m = idx % M;
-    int tmp = idx / M;
-    int n = tmp % N;
-    int b = tmp / N;
-    float cost = 0.0f;
-    for (int d = 0; d < D; ++d) {
-        for (int q = 0; q < Q; ++q) {
-            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-            float y = Y[yidx];
-            cost -= y * logX[xidx] + (1.0f - y) * log1minusX[xidx];
-        }
-    }
-    C[idx] = cost;
-}
+// C[b, n, m] for X1 (and X2, BCE's log(1 - x)) [B, N, K] and Y [B, M, K]:
+//   MSE: sum (x - y)^2,   CTC: -sum x y,   BCE: -sum (y log x + (1 - y) log(1 - x)) with X1 = log x.
+// Grid: x = B * tiles_N * tiles_M.
+template <int OP>
+__global__ void __launch_bounds__(PAIR_THREADS)
+pair_cost_forward_kernel(const float* __restrict__ X1, const float* __restrict__ X2, const float* __restrict__ Y,
+                         float* __restrict__ C, int N, int M, int K) {
+    __shared__ float xs[PAIR_CHUNK][PAIR_TILE + 1];
+    __shared__ float x2s[OP == PAIR_BCE ? PAIR_CHUNK : 1][PAIR_TILE + 1];
+    __shared__ float ys[PAIR_CHUNK][PAIR_TILE + 1];
+    const int tiles_N = (N + PAIR_TILE - 1) / PAIR_TILE, tiles_M = (M + PAIR_TILE - 1) / PAIR_TILE;
+    const int64_t tile = blockIdx.x;
+    const int b = static_cast<int>(tile / (static_cast<int64_t>(tiles_N) * tiles_M));
+    const int rest = static_cast<int>(tile % (static_cast<int64_t>(tiles_N) * tiles_M));
+    const int n0 = (rest / tiles_M) * PAIR_TILE, m0 = (rest % tiles_M) * PAIR_TILE;
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    X1 += static_cast<int64_t>(b) * N * K;
+    if (OP == PAIR_BCE) X2 += static_cast<int64_t>(b) * N * K;
+    Y += static_cast<int64_t>(b) * M * K;
 
-__global__ void ctc_cost_forward_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                        float* __restrict__ C, int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int m = idx % M;
-    int tmp = idx / M;
-    int n = tmp % N;
-    int b = tmp / N;
-    float cost = 0.0f;
-    for (int d = 0; d < D; ++d) {
-        for (int q = 0; q < Q; ++q) {
-            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-            cost -= X[xidx] * Y[yidx];
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += PAIR_CHUNK) {
+        load_rows_transposed(xs, X1, N, K, n0, k0);
+        if (OP == PAIR_BCE) load_rows_transposed(x2s, X2, N, K, n0, k0);
+        load_rows_transposed(ys, Y, M, K, m0, k0);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < PAIR_CHUNK; ++k) {
+            float x[4], x2[4], y[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i] = xs[k][ty + 16 * i];
+                x2[i] = OP == PAIR_BCE ? x2s[k][ty + 16 * i] : 0.0f;
+                y[i] = ys[k][tx + 16 * i];
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (OP == PAIR_MSE) {
+                        float d = x[r] - y[c];
+                        acc[r][c] += d * d;
+                    } else if (OP == PAIR_CTC) {
+                        acc[r][c] -= x[r] * y[c];
+                    } else {  // zero padding of all three inputs adds 0
+                        acc[r][c] -= y[c] * x[r] + (1.0f - y[c]) * x2[r];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    float* out = C + static_cast<int64_t>(b) * N * M;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int n = n0 + ty + 16 * r;
+        if (n >= N) continue;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int m = m0 + tx + 16 * c;
+            if (m < M) out[static_cast<int64_t>(n) * M + m] = acc[r][c];
         }
     }
-    C[idx] = cost;
 }
 
 __global__ void ctc_step_weights_kernel(const int64_t* __restrict__ targets,
@@ -526,126 +560,109 @@ __global__ void subseq_initialize_kernel(const int64_t* __restrict__ list_N,
     end_penalty[idx] = end_weight;
 }
 
-__global__ void mse_grad_x_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                  const float* __restrict__ grad_C, float* __restrict__ grad_X,
-                                  int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int n = tmp % N;
-    int b = tmp / N;
-    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-    float x = X[xidx];
-    float grad = 0.0f;
-    for (int m = 0; m < M; ++m) {
-        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-        grad += 2.0f * (x - Y[yidx]) * grad_C[idx3(b, n, m, N, M)];
-    }
-    grad_X[xidx] = grad;
-}
+// The gradient of one side's frames, OWN [B, I, K], from grad_C and the other side's frames OTHER [B, L, K]:
+//   grad[b, i, k] = sum over l of G(i, l) * term(own[b, i, k], other[b, l, k]),
+// with G(i, l) = grad_C[b, i, l] for X (TRANSPOSED false) and grad_C[b, l, i] for Y (true). Terms:
+//   MSE: 2 (own - other);   CTC: -other;
+//   BCE, own = x (clamped): (1 - y) / (1 - x) - y / x, as P = sum G y and S = sum G: (S - P) / (1 - x) - P / x;
+//   BCE, own = y: log(1 - x) - log x, with OTHER = log x and OTHER2 = log(1 - x).
+// A block owns TI = 16 ROWS rows i by TK = 16 COLS features k, each thread ROWS x COLS of them (16 in all):
+// 64 x 64 for many features, 256 x 16 for at most 16, which would leave most of a 64-wide tile idle.
+// With few such tiles, the sum over l is split into gridDim.z segments of l_step frames, each block writing
+// its part to slice z of grad [gridDim.z, B, I, K], which the caller sums (the epilogues are linear).
+// Grid: x = B * tiles_I, y = tiles_K, z = segments.
+enum PairGrad { GRAD_MSE = 0, GRAD_CTC = 1, GRAD_BCE_X = 2, GRAD_BCE_Y = 3 };
 
-__global__ void mse_grad_y_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                  const float* __restrict__ grad_C, float* __restrict__ grad_Y,
-                                  int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int m = tmp % M;
-    int b = tmp / M;
-    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-    float y = Y[yidx];
-    float grad = 0.0f;
-    for (int n = 0; n < N; ++n) {
-        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-        grad += 2.0f * (y - X[xidx]) * grad_C[idx3(b, n, m, N, M)];
-    }
-    grad_Y[yidx] = grad;
-}
+template <int OP, bool TRANSPOSED, int COLS>
+__global__ void __launch_bounds__(PAIR_THREADS)
+pair_cost_backward_kernel(const float* __restrict__ own, const float* __restrict__ other,
+                          const float* __restrict__ other2, const float* __restrict__ grad_C,
+                          float* __restrict__ grad, int B, int I, int L, int K, int l_step) {
+    constexpr int ROWS = 16 / COLS, TI = 16 * ROWS, TK = 16 * COLS;
+    __shared__ float gs[PAIR_CHUNK][TI + 1];   // gs[l][i]
+    __shared__ float os[PAIR_CHUNK][TK + 1];   // os[l][k]
+    const int tiles_I = (I + TI - 1) / TI;
+    const int b = blockIdx.x / tiles_I;
+    const int i0 = (blockIdx.x % tiles_I) * TI, k0 = blockIdx.y * TK;
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    grad_C += static_cast<int64_t>(b) * I * L;
+    other += static_cast<int64_t>(b) * L * K;
+    if (OP == GRAD_BCE_Y) other2 += static_cast<int64_t>(b) * L * K;
+    const int64_t base = static_cast<int64_t>(b) * I * K;
+    grad += static_cast<int64_t>(blockIdx.z) * B * I * K;
+    const int l_begin = blockIdx.z * l_step, l_end = min(L, l_begin + l_step);
 
-__global__ void bce_grad_x_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                  const float* __restrict__ grad_C, float* __restrict__ grad_X,
-                                  int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int n = tmp % N;
-    int b = tmp / N;
-    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-    float x = X[xidx];
-    float grad = 0.0f;
-    for (int m = 0; m < M; ++m) {
-        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-        float y = Y[yidx];
-        grad += (-(y / x) + (1.0f - y) / (1.0f - x)) * grad_C[idx3(b, n, m, N, M)];
+    float own_v[ROWS][COLS] = {};  // MSE: this thread's own values, for direct differences
+    if (OP == GRAD_MSE) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                int i = i0 + ty + 16 * r, k = k0 + tx + 16 * c;
+                if (i < I && k < K) own_v[r][c] = own[base + static_cast<int64_t>(i) * K + k];
+            }
+        }
     }
-    grad_X[xidx] = grad;
-}
-
-__global__ void bce_grad_y_kernel(const float* __restrict__ logX, const float* __restrict__ log1minusX,
-                                  const float* __restrict__ grad_C, float* __restrict__ grad_Y,
-                                  int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int m = tmp % M;
-    int b = tmp / M;
-    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-    float grad = 0.0f;
-    for (int n = 0; n < N; ++n) {
-        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-        grad += (-logX[xidx] + log1minusX[xidx]) * grad_C[idx3(b, n, m, N, M)];
+    float acc[ROWS][COLS] = {};
+    float sum_G[ROWS] = {};
+    for (int l0 = l_begin; l0 < l_end; l0 += PAIR_CHUNK) {
+        for (int e = threadIdx.x; e < PAIR_CHUNK * TI; e += PAIR_THREADS) {
+            if (TRANSPOSED) {  // grad_C[l][i]: i contiguous
+                int l = e / TI, i = e % TI;
+                gs[l][i] = (l0 + l < l_end && i0 + i < I) ? grad_C[static_cast<int64_t>(l0 + l) * I + i0 + i] : 0.0f;
+            } else {           // grad_C[i][l]: l contiguous
+                int i = e / PAIR_CHUNK, l = e % PAIR_CHUNK;
+                gs[l][i] = (l0 + l < l_end && i0 + i < I) ? grad_C[static_cast<int64_t>(i0 + i) * L + l0 + l] : 0.0f;
+            }
+        }
+        for (int e = threadIdx.x; e < PAIR_CHUNK * TK; e += PAIR_THREADS) {
+            int l = e / TK, k = e % TK;
+            float v = 0.0f;
+            if (l0 + l < l_end && k0 + k < K) {
+                int64_t idx = static_cast<int64_t>(l0 + l) * K + k0 + k;
+                v = OP == GRAD_BCE_Y ? other2[idx] - other[idx] : other[idx];
+            }
+            os[l][k] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int l = 0; l < PAIR_CHUNK; ++l) {
+            float g[ROWS], o[COLS];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) g[r] = gs[l][ty + 16 * r];
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) o[c] = os[l][tx + 16 * c];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                if (OP == GRAD_BCE_X) sum_G[r] += g[r];
+#pragma unroll
+                for (int c = 0; c < COLS; ++c) {
+                    if (OP == GRAD_MSE) acc[r][c] += g[r] * (own_v[r][c] - o[c]);
+                    else acc[r][c] += g[r] * o[c];
+                }
+            }
+        }
+        __syncthreads();
     }
-    grad_Y[yidx] = grad;
-}
-
-__global__ void ctc_grad_x_kernel(const float* __restrict__ Y, const float* __restrict__ grad_C,
-                                  float* __restrict__ grad_X, int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int n = tmp % N;
-    int b = tmp / N;
-    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-    float grad = 0.0f;
-    for (int m = 0; m < M; ++m) {
-        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-        grad -= Y[yidx] * grad_C[idx3(b, n, m, N, M)];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        int i = i0 + ty + 16 * r;
+        if (i >= I) continue;
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            int k = k0 + tx + 16 * c;
+            if (k >= K) continue;
+            int64_t idx = base + static_cast<int64_t>(i) * K + k;
+            float value = acc[r][c];
+            if (OP == GRAD_MSE) value *= 2.0f;
+            else if (OP == GRAD_CTC) value = -value;
+            else if (OP == GRAD_BCE_X) {
+                float x = own[idx];
+                value = (sum_G[r] - value) / (1.0f - x) - value / x;
+            }
+            grad[idx] = value;
+        }
     }
-    grad_X[xidx] = grad;
-}
-
-__global__ void ctc_grad_y_kernel(const float* __restrict__ X, const float* __restrict__ grad_C,
-                                  float* __restrict__ grad_Y, int64_t total, int N, int M, int D, int Q) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int q = idx % Q;
-    int tmp = idx / Q;
-    int d = tmp % D;
-    tmp /= D;
-    int m = tmp % M;
-    int b = tmp / M;
-    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
-    float grad = 0.0f;
-    for (int n = 0; n < N; ++n) {
-        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
-        grad -= X[xidx] * grad_C[idx3(b, n, m, N, M)];
-    }
-    grad_Y[yidx] = grad;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1266,42 +1283,68 @@ __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, c
 
 }  // namespace
 
+// Launch helpers of the pair-cost kernels; X [B, N, D, Q] and Y [B, M, D, Q] are contiguous, K = D * Q.
+template <int OP>
+void launch_pair_cost_forward(const torch::Tensor& X1, const float* X2, const torch::Tensor& Y, torch::Tensor& C) {
+    int B = X1.size(0), N = X1.size(1), M = Y.size(1);
+    int K = static_cast<int>(X1.numel() / std::max<int64_t>(1, static_cast<int64_t>(B) * N));
+    int64_t blocks = static_cast<int64_t>(B) * ceil_div(N, PAIR_TILE) * ceil_div(M, PAIR_TILE);
+    if (blocks == 0) return;
+    pair_cost_forward_kernel<OP><<<blocks, PAIR_THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
+        X1.data_ptr<float>(), X2, Y.data_ptr<float>(), C.data_ptr<float>(), N, M, K);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int OP, bool TRANSPOSED>
+void launch_pair_cost_backward(const float* own, const torch::Tensor& other, const float* other2,
+                               const torch::Tensor& grad_C, torch::Tensor& grad) {
+    int B = grad.size(0), I = grad.size(1), L = other.size(1);
+    int K = static_cast<int>(grad.numel() / std::max<int64_t>(1, static_cast<int64_t>(B) * I));
+    if (grad.numel() == 0) return;
+    if (L == 0) { grad.zero_(); return; }
+    const int TI = K <= 16 ? 256 : 64, TK = K <= 16 ? 16 : 64;
+    const int64_t tiles = static_cast<int64_t>(B) * ceil_div(I, TI) * ceil_div(K, TK);
+    // Enough blocks for about 16 per SM (any GPU: its SM count), but segments of at least 128 frames.
+    const int64_t target = 16LL * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    int segments = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(ceil_div(target, tiles), L / 128)));
+    const int l_step = ceil_div(ceil_div(L, segments), PAIR_CHUNK) * PAIR_CHUNK;
+    segments = ceil_div(L, l_step);
+    torch::Tensor out = segments == 1 ? grad : torch::empty({segments, grad.numel()}, grad.options());
+    dim3 blocks(static_cast<unsigned>(tiles / ceil_div(K, TK)), ceil_div(K, TK), segments);
+    auto args = [&](auto kernel) {
+        kernel<<<blocks, PAIR_THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
+            own, other.data_ptr<float>(), other2, grad_C.data_ptr<float>(), out.data_ptr<float>(), B, I, L, K, l_step);
+    };
+    if (K <= 16) args(pair_cost_backward_kernel<OP, TRANSPOSED, 1>);
+    else args(pair_cost_backward_kernel<OP, TRANSPOSED, 4>);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (segments > 1) grad.view({-1}).copy_(out.sum(0));
+}
+
 torch::Tensor mse_cost_forward_cuda(torch::Tensor X, torch::Tensor Y) {
     CHECK_CUDA(X); CHECK_CUDA(Y); CHECK_FLOAT(X); CHECK_FLOAT(Y);
     X = X.contiguous();
     Y = Y.contiguous();
-    int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
-    auto C = torch::empty({B, N, M}, X.options());
-    int64_t total = static_cast<int64_t>(B) * N * M;
-    mse_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
-    return C;
-}
+    auto C = torch::empty({X.size(0), X.size(1), Y.size(1)}, X.options());
+    launch_pair_cost_forward<PAIR_MSE>(X, nullptr, Y, C);
+    return C;}
 
 torch::Tensor bce_cost_forward_cuda(torch::Tensor logX, torch::Tensor log1minusX, torch::Tensor Y) {
     CHECK_CUDA(logX); CHECK_CUDA(log1minusX); CHECK_CUDA(Y); CHECK_FLOAT(logX); CHECK_FLOAT(log1minusX); CHECK_FLOAT(Y);
     logX = logX.contiguous();
     log1minusX = log1minusX.contiguous();
     Y = Y.contiguous();
-    int B = logX.size(0), N = logX.size(1), D = logX.size(2), Q = logX.size(3), M = Y.size(1);
-    auto C = torch::empty({B, N, M}, logX.options());
-    int64_t total = static_cast<int64_t>(B) * N * M;
-    bce_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        logX.data_ptr<float>(), log1minusX.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
-    return C;
-}
+    auto C = torch::empty({logX.size(0), logX.size(1), Y.size(1)}, logX.options());
+    launch_pair_cost_forward<PAIR_BCE>(logX, log1minusX.data_ptr<float>(), Y, C);
+    return C;}
 
 torch::Tensor ctc_cost_forward_cuda(torch::Tensor X, torch::Tensor Y) {
     CHECK_CUDA(X); CHECK_CUDA(Y); CHECK_FLOAT(X); CHECK_FLOAT(Y);
     X = X.contiguous();
     Y = Y.contiguous();
-    int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
-    auto C = torch::empty({B, N, M}, X.options());
-    int64_t total = static_cast<int64_t>(B) * N * M;
-    ctc_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
-    return C;
-}
+    auto C = torch::empty({X.size(0), X.size(1), Y.size(1)}, X.options());
+    launch_pair_cost_forward<PAIR_CTC>(X, nullptr, Y, C);
+    return C;}
 
 std::vector<torch::Tensor> ctc_initialize_cuda(torch::Tensor X,
                                                torch::Tensor targets,
@@ -1399,17 +1442,11 @@ std::vector<torch::Tensor> mse_cost_backward_cuda(torch::Tensor X, torch::Tensor
     X = X.contiguous();
     Y = Y.contiguous();
     grad_C = grad_C.contiguous();
-    int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
-    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
-    mse_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
-    mse_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_Y.data_ptr<float>(), total_y, N, M, D, Q);
-    return {grad_X, grad_Y};
-}
+    launch_pair_cost_backward<GRAD_MSE, false>(X.data_ptr<float>(), Y, nullptr, grad_C, grad_X);
+    launch_pair_cost_backward<GRAD_MSE, true>(Y.data_ptr<float>(), X, nullptr, grad_C, grad_Y);
+    return {grad_X, grad_Y};}
 
 std::vector<torch::Tensor> bce_cost_backward_cuda(torch::Tensor X, torch::Tensor logX, torch::Tensor log1minusX,
                                                   torch::Tensor Y, torch::Tensor grad_C) {
@@ -1420,34 +1457,22 @@ std::vector<torch::Tensor> bce_cost_backward_cuda(torch::Tensor X, torch::Tensor
     log1minusX = log1minusX.contiguous();
     Y = Y.contiguous();
     grad_C = grad_C.contiguous();
-    int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
-    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
-    bce_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
-    bce_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        logX.data_ptr<float>(), log1minusX.data_ptr<float>(), grad_C.data_ptr<float>(), grad_Y.data_ptr<float>(), total_y, N, M, D, Q);
-    return {grad_X, grad_Y};
-}
+    launch_pair_cost_backward<GRAD_BCE_X, false>(X.data_ptr<float>(), Y, nullptr, grad_C, grad_X);
+    launch_pair_cost_backward<GRAD_BCE_Y, true>(nullptr, logX, log1minusX.data_ptr<float>(), grad_C, grad_Y);
+    return {grad_X, grad_Y};}
 
 std::vector<torch::Tensor> ctc_cost_backward_cuda(torch::Tensor X, torch::Tensor Y, torch::Tensor grad_C) {
     CHECK_CUDA(X); CHECK_CUDA(Y); CHECK_CUDA(grad_C); CHECK_FLOAT(X); CHECK_FLOAT(Y); CHECK_FLOAT(grad_C);
     X = X.contiguous();
     Y = Y.contiguous();
     grad_C = grad_C.contiguous();
-    int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
-    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
-    ctc_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
-    ctc_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        X.data_ptr<float>(), grad_C.data_ptr<float>(), grad_Y.data_ptr<float>(), total_y, N, M, D, Q);
-    return {grad_X, grad_Y};
-}
+    launch_pair_cost_backward<GRAD_CTC, false>(nullptr, Y, nullptr, grad_C, grad_X);
+    launch_pair_cost_backward<GRAD_CTC, true>(nullptr, X, nullptr, grad_C, grad_Y);
+    return {grad_X, grad_Y};}
 
 namespace {
 
