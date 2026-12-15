@@ -765,6 +765,25 @@ __device__ __forceinline__ float ddtw_local_G(int b, int n, int m, StepWeights W
     return g;
 }
 
+// Programmatic dependent launch (compute capability >= 9.0): the tile kernels of consecutive anti-diagonals
+// are launched so that a kernel can start while the previous one is still running. Each kernel first does the
+// work that does not depend on the previous anti-diagonal (loading C, W and the boundary conditions, computing
+// the gradients K), then waits for the previous kernel to complete and its writes to be visible
+// (wait_for_previous_grid), and allows the next kernel to start (allow_next_grid). Without programmatic launch
+// (the first anti-diagonal, older GPUs, or code compiled for compute capability < 9.0, where both are compiled
+// out: see supports_programmatic_launch), the previous kernel has completed at kernel start.
+__device__ __forceinline__ void wait_for_previous_grid() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void allow_next_grid() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
 // Position of the block's tile: tile row first_tile_row + blockIdx.y on anti-diagonal tile_diag, batch item
 // blockIdx.x (gridDim.x has no practical limit, gridDim.y at most 65535 tiles per anti-diagonal).
 struct TilePosition {
@@ -778,8 +797,9 @@ struct TilePosition {
 };
 
 // Forward pass over one anti-diagonal of tiles.
-// Phase 1 loads, in parallel, C, W and the start value of the tile's cells, and D of the halo cells above and
-// to the left (max_a rows, max_b columns; computed by earlier launches) into shared memory. Phase 2 runs the
+// Phase 1 loads, in parallel, C, W and the start value of the tile's cells and then, after the previous
+// anti-diagonal has completed, D of the halo cells above and to the left (max_a rows, max_b columns) into shared
+// memory. Phase 2 runs the
 // wavefront over the tile's local anti-diagonals (thread r computes row r of the tile), with the arithmetic of
 // ddtw_local_min. Phase 3 writes D of the tile to global memory.
 // Shared memory: (tile + max_a) * (tile + max_b) + tile * tile * (S + 2) floats.
@@ -808,15 +828,6 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
     float* W_sh = start_sh + T2;              // [tile][tile][S]
 
     // phase 1
-    for (int i = threadIdx.x; i < rows * cols; i += blockDim.x) {
-        int r = i / cols - max_a;
-        int c = i % cols - max_b;
-        int n = n0 + r;
-        int m = m0 + c;
-        if ((r < 0 || c < 0) && n >= 0 && m >= 0 && n < len_N && m < len_M) {
-            D_sh[i] = D[idx3(b, n, m, N, M)];
-        }
-    }
     for (int i = threadIdx.x; i < T2; i += blockDim.x) {
         int n = n0 + i / tile;
         int m = m0 + i % tile;
@@ -827,6 +838,17 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
             for (int s = 0; s < S; ++s) {
                 W_sh[i * S + s] = W(b, n, m, s);
             }
+        }
+    }
+    wait_for_previous_grid();  // D of the halo is written by the previous anti-diagonals
+    allow_next_grid();
+    for (int i = threadIdx.x; i < rows * cols; i += blockDim.x) {
+        int r = i / cols - max_a;
+        int c = i % cols - max_b;
+        int n = n0 + r;
+        int m = m0 + c;
+        if ((r < 0 || c < 0) && n >= 0 && m >= 0 && n < len_N && m < len_M) {
+            D_sh[i] = D[idx3(b, n, m, N, M)];
         }
     }
     __syncthreads();
@@ -870,7 +892,8 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
 // Backward pass over one anti-diagonal of tiles (in reverse order of the forward pass).
 // Phase 1 computes, fully in parallel, the gradients K of the tile's cells and of the halo cells below and to
 // the right that are successors of the tile's cells (max_a rows, max_b columns), and initializes E: the end
-// gradient for the tile's cells, E from global memory (computed by earlier launches) for the halo cells.
+// gradient for the tile's cells and, after the previous anti-diagonal has completed, E from global memory for
+// the halo cells.
 // Phase 2 runs the wavefront over the local anti-diagonals in reverse order (thread r computes row r of the
 // tile); it only combines E and K in shared memory. Phase 3 writes E of the tile to global memory.
 // Shared memory: R * (S + 1) floats with R = (tile + max_a) * (tile + max_b).
@@ -910,9 +933,18 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
             if (r < tile && c < tile) {
                 int i_end = find_condition(end_keys + b * max_end, max_end, static_cast<int64_t>(n) * M + m);
                 E_sh[i] = i_end >= 0 ? end_grads[b * max_end + i_end] : 0.0f;
-            } else {
-                E_sh[i] = E[idx3(b, n, m, N, M)];
             }
+        }
+    }
+    wait_for_previous_grid();  // E of the halo is written by the previous anti-diagonals
+    allow_next_grid();
+    for (int i = threadIdx.x; i < R; i += blockDim.x) {
+        int r = i / cols;
+        int c = i % cols;
+        int n = n0 + r;
+        int m = m0 + c;
+        if ((r >= tile || c >= tile) && n < len_N && m < len_M) {
+            E_sh[i] = E[idx3(b, n, m, N, M)];
         }
     }
     __syncthreads();
@@ -1432,9 +1464,39 @@ TileConfig tile_config(int64_t tile_size, const Steps& steps) {
     }
 }
 
-// Calls launch(tile_diag, first_tile_row, grid) for every anti-diagonal of tiles, in forward or reverse order.
+// Launches kernel<<<grid, threads, shared_bytes, stream>>>(args...), with programmatic stream serialization if
+// programmatic (see wait_for_previous_grid).
+template <typename... KernelArgs, typename... Args>
+void launch_kernel(void (*kernel)(KernelArgs...), dim3 grid, int threads, size_t shared_bytes, cudaStream_t stream,
+                   bool programmatic, Args&&... args) {
+    cudaLaunchAttribute attribute;
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config = {};
+    config.gridDim = grid;
+    config.blockDim = dim3(threads);
+    config.dynamicSmemBytes = shared_bytes;
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = programmatic ? 1 : 0;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...));
+}
+
+// Whether kernel waits for the previous grid (wait_for_previous_grid), so that it may be launched with
+// programmatic dependent launch: the code that runs on the device was compiled for compute capability >= 9.0
+// (its PTX version, which is what __CUDA_ARCH__ was when it was compiled).
+template <typename... KernelArgs>
+bool supports_programmatic_launch(void (*kernel)(KernelArgs...)) {
+    cudaFuncAttributes attributes;
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    return attributes.ptxVersion >= 90;
+}
+
+// Calls launch(tile_diag, first_tile_row, grid, programmatic) for every anti-diagonal of tiles, in forward or
+// reverse order. programmatic: launch with programmatic dependent launch, if programmatic_ok and not the first
+// anti-diagonal (whose inputs come from other kernels).
 template <typename Launch>
-void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, Launch launch) {
+void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, bool programmatic_ok, Launch launch) {
     int tiles_N = ceil_div(N, tile);
     int tiles_M = ceil_div(M, tile);
     int num_diags = tiles_N + tiles_M - 1;
@@ -1442,8 +1504,7 @@ void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, Launch 
         int tile_diag = reverse ? num_diags - 1 - k : k;
         int first = std::max(0, tile_diag - (tiles_M - 1));
         int last = std::min(tile_diag, tiles_N - 1);
-        launch(tile_diag, first, dim3(B, last - first + 1));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        launch(tile_diag, first, dim3(B, last - first + 1), programmatic_ok && k > 0);
     }
 }
 
@@ -1543,8 +1604,10 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     dispatch_min_function(min_func_i, steps.S + 1, [&](auto mf, auto ns) {
         constexpr int MF = decltype(mf)::value;
         constexpr int NS = decltype(ns)::value;
-        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/false, [&](int tile_diag, int first, dim3 grid) {
-            ddtw_forward_tile_kernel<MF, NS><<<grid, cfg.threads, cfg.forward_bytes, stream>>>(
+        bool programmatic_ok = supports_programmatic_launch(ddtw_forward_tile_kernel<MF, NS>);
+        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/false, programmatic_ok,
+                               [&](int tile_diag, int first, dim3 grid, bool pdl) {
+            launch_kernel(ddtw_forward_tile_kernel<MF, NS>, grid, cfg.threads, cfg.forward_bytes, stream, pdl,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
                 list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
@@ -1623,8 +1686,10 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
     dispatch_min_function(min_func_i, steps.S + 1, [&](auto mf, auto ns) {
         constexpr int MF = decltype(mf)::value;
         constexpr int NS = decltype(ns)::value;
-        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, [&](int tile_diag, int first, dim3 grid) {
-            ddtw_backward_tile_kernel<MF, NS><<<grid, cfg.threads, cfg.backward_bytes, stream>>>(
+        bool programmatic_ok = supports_programmatic_launch(ddtw_backward_tile_kernel<MF, NS>);
+        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, programmatic_ok,
+                               [&](int tile_diag, int first, dim3 grid, bool pdl) {
+            launch_kernel(ddtw_backward_tile_kernel<MF, NS>, grid, cfg.threads, cfg.backward_bytes, stream, pdl,
                 E.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
