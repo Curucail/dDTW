@@ -220,6 +220,33 @@ def test_bitwise_partial_matching():
                                 (list_N, list_M), debug=False)
 
 
+@pytest.mark.parametrize("min_function", ["softmin", "hardmin"])
+@pytest.mark.parametrize("steps", ["default", "sym2", "five", "big"])
+def test_bitwise_fused_backward(min_function, steps):
+    # enough tiles to fill the GPU: the backward writes grad_C directly (no finalize pass); not for "big" steps,
+    # whose edge strips would be too large
+    torch.manual_seed(14)
+    B, N, M = 200, 97, 131
+    list_N = torch.randint(1, N + 1, (B,))
+    list_M = torch.randint(1, M + 1, (B,))
+    list_N[0], list_M[0] = N, M
+    inputs = {"C": torch.rand(B, N, M), "list_N": list_N, "list_M": list_M}
+    assert_bitwise_like_untiled(dtw_model(min_function, 0.4, steps), inputs, (list_N, list_M), debug=False,
+                                tiles=(None, 16, 32))
+
+
+@pytest.mark.parametrize("min_function", ["softmin", "smoothmin", "sparsemin", "hardmin"])
+def test_fused_backward_like_unfused(min_function):
+    # store_debug needs E and uses the unfused backward
+    torch.manual_seed(15)
+    B, N, M = 300, 60, 75
+    inputs = {"C": torch.rand(B, N, M), "list_N": torch.randint(1, N + 1, (B,)), "list_M": torch.randint(1, M + 1, (B,))}
+    make_model = dtw_model(min_function, 0.5)
+    fused = run(make_model, inputs, "tiled")
+    unfused = run(make_model, inputs, "tiled", store_debug=True)
+    assert bitwise_equal(fused["grad"], unfused["grad"])
+
+
 # 2. smoothmin and sparsemin against float64 --------------------------------------------------------------
 
 @pytest.mark.parametrize("min_function", ["smoothmin", "sparsemin"])

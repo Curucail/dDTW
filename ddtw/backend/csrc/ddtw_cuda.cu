@@ -796,6 +796,29 @@ struct TilePosition {
     }
 };
 
+// E of the cells that later backward tiles read as their halo, for the fused backward (whose buffer E holds
+// grad_C instead of E). The halo of a tile consists of the first max_a rows (rows strip) and the first max_b
+// columns (columns strip) of the tiles above and to the right of it: a halo cell in a row n >= n0 + tile lies in
+// the first max_a rows of its own tile, any other halo cell in the first max_b columns of its own tile.
+// rows: [B][tiles_N][max_a][M], cols: [B][tiles_M][max_b][N].
+struct EdgeStrips {
+    bool enabled;
+    float* rows;
+    float* cols;
+    int tile, tiles_N, tiles_M, max_a, max_b, N, M;
+
+    __device__ __forceinline__ bool fused() const { return enabled; }
+    __device__ __forceinline__ int64_t row_index(int b, int n, int m) const {
+        return ((static_cast<int64_t>(b) * tiles_N + n / tile) * max_a + n % tile) * M + m;
+    }
+    __device__ __forceinline__ int64_t col_index(int b, int n, int m) const {
+        return ((static_cast<int64_t>(b) * tiles_M + m / tile) * max_b + m % tile) * N + n;
+    }
+    __device__ __forceinline__ float load(int b, int n, int m, bool in_rows) const {
+        return in_rows ? rows[row_index(b, n, m)] : cols[col_index(b, n, m)];
+    }
+};
+
 // Forward pass over one anti-diagonal of tiles.
 // Phase 1 loads, in parallel, C, W and the start value of the tile's cells and then, after the previous
 // anti-diagonal has completed, D of the halo cells above and to the left (max_a rows, max_b columns) into shared
@@ -897,8 +920,14 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
 // Phase 2 runs the wavefront over the local anti-diagonals in reverse order (thread r computes row r of the
 // tile); it only combines E and K in shared memory. Phase 3 writes E of the tile to global memory.
 // Shared memory: R * (S + 1) floats with R = (tile + max_a) * (tile + max_b).
+//
+// Fused variant (strips.fused(), see EdgeStrips): phase 1 also keeps G of the tile cells (R * (S + 1) + tile^2
+// floats of shared memory), and phase 3 writes grad_C = grad_output * E * G to the buffer E (0 for cells
+// outside the active lengths) and E of the tile's edge strips to strips, from which later tiles load their halo.
+// This saves the separate pass of ddtw_backward_finalize_kernel over the whole matrix.
 template <int MF, int NS>
-__global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* __restrict__ end_keys,
+__global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips strips,
+        const float* __restrict__ grad_output, const int64_t* __restrict__ end_keys,
         const float* __restrict__ end_grads, int max_end, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
@@ -909,13 +938,24 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
     const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
     const int len_N = list_N[b];
     const int len_M = list_M[b];
-    if (n0 >= len_N || m0 >= len_M) return;  // uniform for the whole block; E is zero-initialized
+    const bool fused = strips.fused();
+    if (n0 >= len_N || m0 >= len_M) {  // uniform for the whole block
+        if (fused) {  // no recursion here: grad_C = 0
+            for (int i = threadIdx.x; i < tile * tile; i += blockDim.x) {
+                int n = n0 + i / tile;
+                int m = m0 + i % tile;
+                if (n < N && m < M) E[idx3(b, n, m, N, M)] = 0.0f;
+            }
+        }
+        return;
+    }
 
     const int S = steps.S;
     const int cols = tile + steps.max_b;
     const int R = (tile + steps.max_a) * cols;
-    float* E_sh = shared;       // [rows][cols]
-    float* K_sh = shared + R;   // [rows][cols][S]
+    float* E_sh = shared;                    // [rows][cols]
+    float* K_sh = shared + R;                // [rows][cols][S]
+    float* G_sh = shared + R * (S + 1);      // [tile][tile], fused only
 
     // phase 1
     for (int i = threadIdx.x; i < R; i += blockDim.x) {
@@ -933,6 +973,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
             if (r < tile && c < tile) {
                 int i_end = find_condition(end_keys + b * max_end, max_end, static_cast<int64_t>(n) * M + m);
                 E_sh[i] = i_end >= 0 ? end_grads[b * max_end + i_end] : 0.0f;
+                if (fused) G_sh[r * tile + c] = ddtw_local_G(b, n, m, W, grads, S);
             }
         }
     }
@@ -944,7 +985,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
         int n = n0 + r;
         int m = m0 + c;
         if ((r >= tile || c >= tile) && n < len_N && m < len_M) {
-            E_sh[i] = E[idx3(b, n, m, N, M)];
+            E_sh[i] = fused ? strips.load(b, n, m, r >= tile) : E[idx3(b, n, m, N, M)];
         }
     }
     __syncthreads();
@@ -974,11 +1015,30 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
     }
 
     // phase 3
+    if (!fused) {
+        for (int i = threadIdx.x; i < tile * tile; i += blockDim.x) {
+            int r_i = i / tile;
+            int c_i = i % tile;
+            if (n0 + r_i < len_N && m0 + c_i < len_M) {
+                E[idx3(b, n0 + r_i, m0 + c_i, N, M)] = E_sh[r_i * cols + c_i];
+            }
+        }
+        return;
+    }
+    const float g_out = grad_output[b];
     for (int i = threadIdx.x; i < tile * tile; i += blockDim.x) {
         int r_i = i / tile;
         int c_i = i % tile;
-        if (n0 + r_i < len_N && m0 + c_i < len_M) {
-            E[idx3(b, n0 + r_i, m0 + c_i, N, M)] = E_sh[r_i * cols + c_i];
+        int n_i = n0 + r_i;
+        int m_i = m0 + c_i;
+        if (n_i >= N || m_i >= M) continue;
+        if (n_i < len_N && m_i < len_M) {
+            float e = E_sh[r_i * cols + c_i];
+            E[idx3(b, n_i, m_i, N, M)] = g_out * e * G_sh[r_i * tile + c_i];  // as ddtw_backward_finalize_kernel
+            if (r_i < steps.max_a) strips.rows[strips.row_index(b, n_i, m_i)] = e;
+            if (c_i < steps.max_b) strips.cols[strips.col_index(b, n_i, m_i)] = e;
+        } else {
+            E[idx3(b, n_i, m_i, N, M)] = 0.0f;
         }
     }
 }
@@ -1678,10 +1738,32 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
     float gamma_f = static_cast<float>(gamma);
     int min_func_i = static_cast<int>(min_func);
-    // E during the recursion (only the active cells are written), grad_C after ddtw_backward_finalize_kernel
-    auto E = store_E ? torch::zeros_like(C) : torch::empty_like(C);
-
     auto cfg = tile_config(tile_size, steps);
+    const int tiles_N = static_cast<int>(ceil_div(N, cfg.tile));
+    const int tiles_M = static_cast<int>(ceil_div(M, cfg.tile));
+    // Fused backward (see ddtw_backward_tile_kernel), if the longest anti-diagonals have at least one tile per SM.
+    // The fused kernel saves a pass over the whole matrix (memory bandwidth), but adds work to phase 3 of every
+    // tile. With fewer tiles than SMs, the GPU is idle most of the time, the saved pass is cheap, and the extra
+    // work in each tile lengthens the critical path (RTX 5090: 10 % slower backward for B = 1, N = M = 2048);
+    // with more, the saved pass dominates (RTX 5090: 8-25 % faster backward).
+    // Not if E itself is requested (store_debug), the edge strips would take more than a quarter of the memory
+    // of E (small tiles, large steps), or G does not fit into the shared memory.
+    const size_t fused_bytes = cfg.backward_bytes + static_cast<size_t>(cfg.tile) * cfg.tile * sizeof(float);
+    const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const bool fused = !store_E && static_cast<int64_t>(B) * std::min(tiles_N, tiles_M) >= num_sms &&
+                       4 * (steps.max_a + steps.max_b) <= cfg.tile && fused_bytes <= MAX_SHARED_BYTES;
+    // E during the recursion (only the active cells are written), grad_C after ddtw_backward_finalize_kernel;
+    // fused: grad_C (every cell is written)
+    auto E = store_E ? torch::zeros_like(C) : torch::empty_like(C);
+    torch::Tensor strip_rows, strip_cols;
+    EdgeStrips strips{fused, nullptr, nullptr, cfg.tile, tiles_N, tiles_M, steps.max_a, steps.max_b, N, M};
+    if (fused) {
+        strip_rows = torch::empty({static_cast<int64_t>(B) * tiles_N * steps.max_a * M}, C.options());
+        strip_cols = torch::empty({static_cast<int64_t>(B) * tiles_M * steps.max_b * N}, C.options());
+        strips.rows = strip_rows.data_ptr<float>();
+        strips.cols = strip_cols.data_ptr<float>();
+    }
+
     torch::Tensor E_copy;  // only for store_debug
     dispatch_min_function(min_func_i, steps.S + 1, [&](auto mf, auto ns) {
         constexpr int MF = decltype(mf)::value;
@@ -1689,13 +1771,15 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
         bool programmatic_ok = supports_programmatic_launch(ddtw_backward_tile_kernel<MF, NS>);
         for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, programmatic_ok,
                                [&](int tile_diag, int first, dim3 grid, bool pdl) {
-            launch_kernel(ddtw_backward_tile_kernel<MF, NS>, grid, cfg.threads, cfg.backward_bytes, stream, pdl,
-                E.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
+            launch_kernel(ddtw_backward_tile_kernel<MF, NS>, grid, cfg.threads,
+                fused ? fused_bytes : cfg.backward_bytes, stream, pdl,
+                E.data_ptr<float>(), strips, grad_output.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
                 list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
         });
 
+        if (fused) return;
         if (store_E) {
             E_copy = E.clone();
         }
