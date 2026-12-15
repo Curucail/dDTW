@@ -1,18 +1,23 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #define CHECK_CUDA(x) TORCH_CHECK(x.is_cuda(), #x " must be a CUDA tensor")
-#define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 #define CHECK_FLOAT(x) TORCH_CHECK(x.scalar_type() == at::kFloat, #x " must be float32")
 #define CHECK_INT32(x) TORCH_CHECK(x.scalar_type() == at::kInt, #x " must be int32")
+#define CHECK_INT16(x) TORCH_CHECK(x.scalar_type() == at::kShort, #x " must be int16")
 
 namespace {
 
 constexpr int THREADS_PER_BLOCK = 256;
+constexpr int STAGED_THREADS = 128;  // max threads per block of the dDTW tile kernels
+constexpr size_t MAX_SHARED_BYTES = 48 * 1024;  // default limit of dynamic shared memory per block
 constexpr int MAX_STEPS = 32;
 constexpr int MINFUNC_SOFTMIN = 1;
 constexpr int MINFUNC_SPARSEMIN = 2;
@@ -23,12 +28,9 @@ inline int ceil_div(int64_t a, int64_t b) {
     return static_cast<int>((a + b - 1) / b);
 }
 
-__device__ __forceinline__ int idx3(int b, int n, int m, int N, int M) {
-    return (b * N + n) * M + m;
-}
-
-__device__ __forceinline__ int idx4(int b, int n, int m, int s, int N, int M, int S) {
-    return ((b * N + n) * M + m) * S + s;
+// Index of element (b, n, m) of a contiguous [B, N, M] tensor (64 bit: B * N * M may exceed 2^31).
+__device__ __forceinline__ int64_t idx3(int b, int n, int m, int N, int M) {
+    return (static_cast<int64_t>(b) * N + n) * M + m;
 }
 
 __device__ void softmin_device(const float* d_dir, int n_steps, float gamma, float* val, float* grads) {
@@ -178,8 +180,8 @@ __device__ void min_dispatch_device(float* d_dir, int n_steps, float gamma, int 
 }
 
 __global__ void mse_cost_forward_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                        float* __restrict__ C, int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                        float* __restrict__ C, int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int m = idx % M;
     int tmp = idx / M;
@@ -188,8 +190,8 @@ __global__ void mse_cost_forward_kernel(const float* __restrict__ X, const float
     float cost = 0.0f;
     for (int d = 0; d < D; ++d) {
         for (int q = 0; q < Q; ++q) {
-            int xidx = ((b * N + n) * D + d) * Q + q;
-            int yidx = ((b * M + m) * D + d) * Q + q;
+            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
+            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
             float diff = X[xidx] - Y[yidx];
             cost += diff * diff;
         }
@@ -199,8 +201,8 @@ __global__ void mse_cost_forward_kernel(const float* __restrict__ X, const float
 
 __global__ void bce_cost_forward_kernel(const float* __restrict__ logX, const float* __restrict__ log1minusX,
                                         const float* __restrict__ Y, float* __restrict__ C,
-                                        int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                        int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int m = idx % M;
     int tmp = idx / M;
@@ -209,8 +211,8 @@ __global__ void bce_cost_forward_kernel(const float* __restrict__ logX, const fl
     float cost = 0.0f;
     for (int d = 0; d < D; ++d) {
         for (int q = 0; q < Q; ++q) {
-            int xidx = ((b * N + n) * D + d) * Q + q;
-            int yidx = ((b * M + m) * D + d) * Q + q;
+            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
+            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
             float y = Y[yidx];
             cost -= y * logX[xidx] + (1.0f - y) * log1minusX[xidx];
         }
@@ -219,8 +221,8 @@ __global__ void bce_cost_forward_kernel(const float* __restrict__ logX, const fl
 }
 
 __global__ void ctc_cost_forward_kernel(const float* __restrict__ X, const float* __restrict__ Y,
-                                        float* __restrict__ C, int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                        float* __restrict__ C, int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int m = idx % M;
     int tmp = idx / M;
@@ -229,8 +231,8 @@ __global__ void ctc_cost_forward_kernel(const float* __restrict__ X, const float
     float cost = 0.0f;
     for (int d = 0; d < D; ++d) {
         for (int q = 0; q < Q; ++q) {
-            int xidx = ((b * N + n) * D + d) * Q + q;
-            int yidx = ((b * M + m) * D + d) * Q + q;
+            int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
+            int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
             cost -= X[xidx] * Y[yidx];
         }
     }
@@ -400,8 +402,8 @@ __global__ void subseq_initialize_kernel(const int64_t* __restrict__ list_N,
 
 __global__ void mse_grad_x_kernel(const float* __restrict__ X, const float* __restrict__ Y,
                                   const float* __restrict__ grad_C, float* __restrict__ grad_X,
-                                  int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -409,11 +411,11 @@ __global__ void mse_grad_x_kernel(const float* __restrict__ X, const float* __re
     tmp /= D;
     int n = tmp % N;
     int b = tmp / N;
-    int xidx = ((b * N + n) * D + d) * Q + q;
+    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
     float x = X[xidx];
     float grad = 0.0f;
     for (int m = 0; m < M; ++m) {
-        int yidx = ((b * M + m) * D + d) * Q + q;
+        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
         grad += 2.0f * (x - Y[yidx]) * grad_C[idx3(b, n, m, N, M)];
     }
     grad_X[xidx] = grad;
@@ -421,8 +423,8 @@ __global__ void mse_grad_x_kernel(const float* __restrict__ X, const float* __re
 
 __global__ void mse_grad_y_kernel(const float* __restrict__ X, const float* __restrict__ Y,
                                   const float* __restrict__ grad_C, float* __restrict__ grad_Y,
-                                  int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -430,11 +432,11 @@ __global__ void mse_grad_y_kernel(const float* __restrict__ X, const float* __re
     tmp /= D;
     int m = tmp % M;
     int b = tmp / M;
-    int yidx = ((b * M + m) * D + d) * Q + q;
+    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
     float y = Y[yidx];
     float grad = 0.0f;
     for (int n = 0; n < N; ++n) {
-        int xidx = ((b * N + n) * D + d) * Q + q;
+        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
         grad += 2.0f * (y - X[xidx]) * grad_C[idx3(b, n, m, N, M)];
     }
     grad_Y[yidx] = grad;
@@ -442,8 +444,8 @@ __global__ void mse_grad_y_kernel(const float* __restrict__ X, const float* __re
 
 __global__ void bce_grad_x_kernel(const float* __restrict__ X, const float* __restrict__ Y,
                                   const float* __restrict__ grad_C, float* __restrict__ grad_X,
-                                  int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -451,11 +453,11 @@ __global__ void bce_grad_x_kernel(const float* __restrict__ X, const float* __re
     tmp /= D;
     int n = tmp % N;
     int b = tmp / N;
-    int xidx = ((b * N + n) * D + d) * Q + q;
+    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
     float x = X[xidx];
     float grad = 0.0f;
     for (int m = 0; m < M; ++m) {
-        int yidx = ((b * M + m) * D + d) * Q + q;
+        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
         float y = Y[yidx];
         grad += (-(y / x) + (1.0f - y) / (1.0f - x)) * grad_C[idx3(b, n, m, N, M)];
     }
@@ -464,8 +466,8 @@ __global__ void bce_grad_x_kernel(const float* __restrict__ X, const float* __re
 
 __global__ void bce_grad_y_kernel(const float* __restrict__ logX, const float* __restrict__ log1minusX,
                                   const float* __restrict__ grad_C, float* __restrict__ grad_Y,
-                                  int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -473,18 +475,18 @@ __global__ void bce_grad_y_kernel(const float* __restrict__ logX, const float* _
     tmp /= D;
     int m = tmp % M;
     int b = tmp / M;
-    int yidx = ((b * M + m) * D + d) * Q + q;
+    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
     float grad = 0.0f;
     for (int n = 0; n < N; ++n) {
-        int xidx = ((b * N + n) * D + d) * Q + q;
+        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
         grad += (-logX[xidx] + log1minusX[xidx]) * grad_C[idx3(b, n, m, N, M)];
     }
     grad_Y[yidx] = grad;
 }
 
 __global__ void ctc_grad_x_kernel(const float* __restrict__ Y, const float* __restrict__ grad_C,
-                                  float* __restrict__ grad_X, int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  float* __restrict__ grad_X, int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -492,18 +494,18 @@ __global__ void ctc_grad_x_kernel(const float* __restrict__ Y, const float* __re
     tmp /= D;
     int n = tmp % N;
     int b = tmp / N;
-    int xidx = ((b * N + n) * D + d) * Q + q;
+    int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
     float grad = 0.0f;
     for (int m = 0; m < M; ++m) {
-        int yidx = ((b * M + m) * D + d) * Q + q;
+        int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
         grad -= Y[yidx] * grad_C[idx3(b, n, m, N, M)];
     }
     grad_X[xidx] = grad;
 }
 
 __global__ void ctc_grad_y_kernel(const float* __restrict__ X, const float* __restrict__ grad_C,
-                                  float* __restrict__ grad_Y, int total, int N, int M, int D, int Q) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                  float* __restrict__ grad_Y, int64_t total, int N, int M, int D, int Q) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int q = idx % Q;
     int tmp = idx / Q;
@@ -511,120 +513,326 @@ __global__ void ctc_grad_y_kernel(const float* __restrict__ X, const float* __re
     tmp /= D;
     int m = tmp % M;
     int b = tmp / M;
-    int yidx = ((b * M + m) * D + d) * Q + q;
+    int64_t yidx = ((static_cast<int64_t>(b) * M + m) * D + d) * Q + q;
     float grad = 0.0f;
     for (int n = 0; n < N; ++n) {
-        int xidx = ((b * N + n) * D + d) * Q + q;
+        int64_t xidx = ((static_cast<int64_t>(b) * N + n) * D + d) * Q + q;
         grad -= X[xidx] * grad_C[idx3(b, n, m, N, M)];
     }
     grad_Y[yidx] = grad;
 }
 
-__global__ void init_start_kernel(const float* __restrict__ C, float* __restrict__ C_start,
-                                  const int16_t* __restrict__ B_start, const float* __restrict__ W_start,
-                                  const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
-                                  const int32_t* __restrict__ num_start_conditions,
-                                  int B, int N, int M, int max_start) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = B * max_start;
-    if (idx >= total) return;
-    int i = idx % max_start;
-    int b = idx / max_start;
-    if (i >= static_cast<int>(num_start_conditions[b])) return;
-    int n = static_cast<int>(B_start[(b * max_start + i) * 2]);
-    int m = static_cast<int>(B_start[(b * max_start + i) * 2 + 1]);
-    if (n < static_cast<int>(list_N[b]) && m < static_cast<int>(list_M[b])) {
-        C_start[idx3(b, n, m, N, M)] = C[idx3(b, n, m, N, M)] * W_start[b * max_start + i];
+// ---------------------------------------------------------------------------------------------------------
+// dDTW recursion
+//
+// Forward:  D[n, m] = min_s( W[n, m, s] * C[n, m] + D[n - a_s, m - b_s] , C_start[n, m] )
+// Backward: E[n, m] = sum_s E[n + a_s, m + b_s] * K[n + a_s, m + b_s, s] + GE[n, m],  grad_C = grad_out * E * G
+// with K the gradients of the minimum function of a cell, G = dD/dC of a cell and GE the gradients of the
+// end conditions. K and G are not stored: they depend only on C, D and W and are recomputed from them with
+// ddtw_local_min, which gives exactly the values of the forward pass.
+//
+// Both recursions run as a tiled wavefront: the matrix is split into tile x tile tiles, and the tiles on one
+// anti-diagonal of tiles are independent (with steps a_s, b_s >= 0 the predecessors of a cell lie in tiles
+// with a smaller tile index sum). One launch computes one anti-diagonal of tiles, one block per tile and batch
+// item. Within a tile, the cells are computed in shared memory by a wavefront over the local anti-diagonals.
+// ---------------------------------------------------------------------------------------------------------
+
+// Step sizes (a_s, b_s): cell (n, m) has the predecessor (n - a_s, m - b_s) for step s. Passed to the kernels
+// by value as __grid_constant__, so the loops over the steps read them from the constant bank.
+struct Steps {
+    int S;             // number of steps
+    int max_a, max_b;  // largest step components: rows and columns of the halo of a tile
+    int a[MAX_STEPS];
+    int b[MAX_STEPS];
+};
+
+// Step weights W[b, n, m, s], indexed with their strides: global weights are an expanded view (strides 0)
+// and need no memory, per-cell weights are a full tensor.
+struct StepWeights {
+    const float* __restrict__ ptr;
+    int64_t sb, sn, sm, ss;
+    __device__ __forceinline__ float operator()(int b, int n, int m, int s) const {
+        return ptr[b * sb + n * sn + m * sm + s * ss];
     }
+};
+
+// Boundary conditions are stored sparsely: per batch item, the keys n * M + m of its conditions, sorted
+// ascending (unused conditions have key INT64_MAX). Returns the index of the last condition at the key in
+// sorted order (the sort is stable: the last one given), or -1.
+__device__ __forceinline__ int find_condition(const int64_t* __restrict__ keys, int count, int64_t key) {
+    int lo = 0;
+    int hi = count;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (keys[mid] <= key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo > 0 && keys[lo - 1] == key) ? lo - 1 : -1;
 }
 
-__global__ void ddtw_forward_kernel(const float* __restrict__ C, float* __restrict__ D,
-                                    float* __restrict__ G, float* __restrict__ GE, float* __restrict__ K,
-                                    const float* __restrict__ W, const float* __restrict__ C_start,
-                                    const int16_t* __restrict__ B_end, const float* __restrict__ W_end,
-                                    float* __restrict__ cost_end, float* __restrict__ grad_end,
-                                    float* __restrict__ cost_out, float gamma, int min_func,
-                                    const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
-                                    const int16_t* __restrict__ step_sizes,
-                                    const int32_t* __restrict__ num_end_conditions,
-                                    int B, int N, int M, int S, int max_end, int number_of_diagonals) {
-    int b = blockIdx.x;
-    int tid = threadIdx.x;
+// Keys of the boundary conditions [B, K, 2], one thread per condition. Unused conditions (i >= num_conditions[b])
+// and, with check_range, conditions outside the active lengths get key INT64_MAX: they sort to the end and
+// match no cell.
+__global__ void condition_keys_kernel(const int16_t* __restrict__ conditions, const int32_t* __restrict__ num_conditions,
+                                      const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
+                                      int64_t* __restrict__ keys, int B, int K, int M, bool check_range) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<int64_t>(B) * K) return;
+    int b = static_cast<int>(idx / K);
+    int i = static_cast<int>(idx % K);
+    int n = conditions[idx * 2];
+    int m = conditions[idx * 2 + 1];
+    bool valid = i < num_conditions[b];
+    if (check_range) {
+        valid = valid && n >= 0 && m >= 0 && n < list_N[b] && m < list_M[b];
+    }
+    keys[idx] = valid ? static_cast<int64_t>(n) * M + m : std::numeric_limits<int64_t>::max();
+}
+
+// Local minimum of cell (n, m), read from global memory: returns D[n, m] and the gradients of the minimum
+// function with respect to its arguments (one per step, then the start condition).
+__device__ __forceinline__ float ddtw_local_min(int b, int n, int m, const float* __restrict__ C, const float* __restrict__ D,
+        StepWeights W, const Steps& steps, const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights,
+        int max_start, float gamma, int min_func, int N, int M, float* grads) {
     float d_dir[MAX_STEPS];
-    float grads[MAX_STEPS];
-    int n_steps = S + 1;
+    const int S = steps.S;
+    float c = C[idx3(b, n, m, N, M)];
+    int i_start = find_condition(start_keys + b * max_start, max_start, static_cast<int64_t>(n) * M + m);
+    for (int s = 0; s < S; ++s) {
+        int n_prev = n - steps.a[s];
+        int m_prev = m - steps.b[s];
+        d_dir[s] = (n_prev >= 0 && m_prev >= 0) ? W(b, n, m, s) * c + D[idx3(b, n_prev, m_prev, N, M)] : INFINITY;
+    }
+    d_dir[S] = i_start >= 0 ? c * start_weights[b * max_start + i_start] : INFINITY;
+    float val = 0.0f;
+    min_dispatch_device(d_dir, S + 1, gamma, min_func, &val, grads);
+    return val;
+}
 
-    for (int p = 0; p < number_of_diagonals; ++p) {
-        int n;
-        int m;
-        if (list_M[b] <= list_N[b]) {
-            m = tid;
-            n = p - m;
-        } else {
-            n = tid;
-            m = p - n;
+// Derivative of D[n, m] with respect to C[n, m], from the local gradients.
+__device__ __forceinline__ float ddtw_local_G(int b, int n, int m, StepWeights W, const float* grads, int S) {
+    float g = grads[S];
+    for (int s = 0; s < S; ++s) {
+        g += grads[s] * W(b, n, m, s);
+    }
+    return g;
+}
+
+// Position of the block's tile: tile row first_tile_row + blockIdx.y on anti-diagonal tile_diag, batch item
+// blockIdx.x (gridDim.x has no practical limit, gridDim.y at most 65535 tiles per anti-diagonal).
+struct TilePosition {
+    int b, n0, m0;
+    __device__ TilePosition(int tile, int tile_diag, int first_tile_row) {
+        b = blockIdx.x;
+        int tile_row = first_tile_row + blockIdx.y;
+        n0 = tile_row * tile;
+        m0 = (tile_diag - tile_row) * tile;
+    }
+};
+
+// Forward pass over one anti-diagonal of tiles.
+// Phase 1 loads, in parallel, C, W and the start value of the tile's cells, and D of the halo cells above and
+// to the left (max_a rows, max_b columns; computed by earlier launches) into shared memory. Phase 2 runs the
+// wavefront over the tile's local anti-diagonals (thread r computes row r of the tile), with the arithmetic of
+// ddtw_local_min. Phase 3 writes D of the tile to global memory.
+// Shared memory: (tile + max_a) * (tile + max_b) + tile * tile * (S + 2) floats.
+__global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __restrict__ D, StepWeights W,
+        const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
+        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int N, int M,
+        int tile, int tile_diag, int first_tile_row) {
+    extern __shared__ float shared[];
+    const TilePosition pos(tile, tile_diag, first_tile_row);
+    const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
+    const int len_N = list_N[b];
+    const int len_M = list_M[b];
+    if (n0 >= len_N || m0 >= len_M) return;  // uniform for the whole block
+
+    const int S = steps.S;
+    const int max_a = steps.max_a;
+    const int max_b = steps.max_b;
+    const int cols = tile + max_b;            // region: rows n0 - max_a ... n0 + tile - 1,
+    const int rows = tile + max_a;            //         columns m0 - max_b ... m0 + tile - 1
+    const int T2 = tile * tile;
+    float* D_sh = shared;                     // [rows][cols]
+    float* C_sh = D_sh + rows * cols;         // [tile][tile]
+    float* start_sh = C_sh + T2;              // [tile][tile]
+    float* W_sh = start_sh + T2;              // [tile][tile][S]
+
+    // phase 1
+    for (int i = threadIdx.x; i < rows * cols; i += blockDim.x) {
+        int r = i / cols - max_a;
+        int c = i % cols - max_b;
+        int n = n0 + r;
+        int m = m0 + c;
+        if ((r < 0 || c < 0) && n >= 0 && m >= 0 && n < len_N && m < len_M) {
+            D_sh[i] = D[idx3(b, n, m, N, M)];
         }
-
-        if (!(n < 0 || m < 0 || n >= list_N[b] || m >= list_M[b] || tid > p)) {
+    }
+    for (int i = threadIdx.x; i < T2; i += blockDim.x) {
+        int n = n0 + i / tile;
+        int m = m0 + i % tile;
+        if (n < len_N && m < len_M) {
+            C_sh[i] = C[idx3(b, n, m, N, M)];
+            int i_start = find_condition(start_keys + b * max_start, max_start, static_cast<int64_t>(n) * M + m);
+            start_sh[i] = i_start >= 0 ? C_sh[i] * start_weights[b * max_start + i_start] : INFINITY;
             for (int s = 0; s < S; ++s) {
-                int n_prev = n - static_cast<int>(step_sizes[s * 2]);
-                int m_prev = m - static_cast<int>(step_sizes[s * 2 + 1]);
-                if (n_prev >= 0 && m_prev >= 0) {
-                    d_dir[s] = W[idx4(b, n, m, s, N, M, S)] * C[idx3(b, n, m, N, M)] + D[idx3(b, n_prev, m_prev, N, M)];
-                } else {
-                    d_dir[s] = INFINITY;
-                }
-                d_dir[S] = C_start[idx3(b, n, m, N, M)];
+                W_sh[i * S + s] = W(b, n, m, s);
             }
+        }
+    }
+    __syncthreads();
 
+    // phase 2
+    const int r = threadIdx.x;
+    const int n = n0 + r;
+    for (int q = 0; q < 2 * tile - 1; ++q) {
+        int c = q - r;
+        int m = m0 + c;
+        if (r < tile && c >= 0 && c < tile && n < len_N && m < len_M) {
+            int i = r * tile + c;
+            float* d_cell = &D_sh[(r + max_a) * cols + (c + max_b)];
+            float d_dir[MAX_STEPS];
+            float grads[MAX_STEPS];
+            for (int s = 0; s < S; ++s) {
+                int a_s = steps.a[s];
+                int b_s = steps.b[s];
+                d_dir[s] = (n >= a_s && m >= b_s) ? W_sh[i * S + s] * C_sh[i] + d_cell[-(a_s * cols + b_s)] : INFINITY;
+            }
+            d_dir[S] = start_sh[i];
             float val = 0.0f;
-            min_dispatch_device(d_dir, n_steps, gamma, min_func, &val, grads);
-            D[idx3(b, n, m, N, M)] = val;
-            for (int s = 0; s < n_steps; ++s) {
-                K[idx4(b, n, m, s, N, M, n_steps)] = grads[s];
-            }
-
-            float g = grads[S];
-            for (int s = 0; s < S; ++s) {
-                g += grads[s] * W[idx4(b, n, m, s, N, M, S)];
-            }
-            G[idx3(b, n, m, N, M)] = g;
+            min_dispatch_device(d_dir, S + 1, gamma, min_func, &val, grads);
+            *d_cell = val;
         }
         __syncthreads();
     }
 
-    if (tid == 0) {
-        int n_end = static_cast<int>(num_end_conditions[b]);
-        for (int i = 0; i < n_end; ++i) {
-            int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
-            int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
-            cost_end[b * max_end + i] = D[idx3(b, n, m, N, M)] + W_end[b * max_end + i] * C[idx3(b, n, m, N, M)];
+    // phase 3
+    for (int i = threadIdx.x; i < T2; i += blockDim.x) {
+        int r_i = i / tile;
+        int c_i = i % tile;
+        if (n0 + r_i < len_N && m0 + c_i < len_M) {
+            D[idx3(b, n0 + r_i, m0 + c_i, N, M)] = D_sh[(r_i + max_a) * cols + (c_i + max_b)];
         }
+    }
+}
 
-        if (max_end <= MAX_STEPS) {
-            float val = 0.0f;
-            float end_grads[MAX_STEPS];
-            min_dispatch_device(&cost_end[b * max_end], max_end, gamma, min_func, &val, end_grads);
-            cost_out[b] = val;
-            for (int i = 0; i < max_end; ++i) {
-                grad_end[b * max_end + i] = end_grads[i];
+// Backward pass over one anti-diagonal of tiles (in reverse order of the forward pass).
+// Phase 1 computes, fully in parallel, the gradients K of the tile's cells and of the halo cells below and to
+// the right that are successors of the tile's cells (max_a rows, max_b columns), and initializes E: the end
+// gradient for the tile's cells, E from global memory (computed by earlier launches) for the halo cells.
+// Phase 2 runs the wavefront over the local anti-diagonals in reverse order (thread r computes row r of the
+// tile); it only combines E and K in shared memory. Phase 3 writes E of the tile to global memory.
+// Shared memory: R * (S + 1) floats with R = (tile + max_a) * (tile + max_b).
+__global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* __restrict__ end_keys,
+        const float* __restrict__ end_grads, int max_end, const float* __restrict__ C, const float* __restrict__ D,
+        StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
+        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int N, int M,
+        int tile, int tile_diag, int first_tile_row) {
+    extern __shared__ float shared[];
+    const TilePosition pos(tile, tile_diag, first_tile_row);
+    const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
+    const int len_N = list_N[b];
+    const int len_M = list_M[b];
+    if (n0 >= len_N || m0 >= len_M) return;  // uniform for the whole block; E is zero-initialized
+
+    const int S = steps.S;
+    const int cols = tile + steps.max_b;
+    const int R = (tile + steps.max_a) * cols;
+    float* E_sh = shared;       // [rows][cols]
+    float* K_sh = shared + R;   // [rows][cols][S]
+
+    // phase 1
+    for (int i = threadIdx.x; i < R; i += blockDim.x) {
+        int r = i / cols;
+        int c = i % cols;
+        int n = n0 + r;
+        int m = m0 + c;
+        if (n < len_N && m < len_M) {
+            float grads[MAX_STEPS];
+            ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+            for (int s = 0; s < S; ++s) {
+                K_sh[i * S + s] = grads[s];
             }
-            for (int i = 0; i < n_end; ++i) {
-                int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
-                int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
-                GE[idx3(b, n, m, N, M)] = grad_end[b * max_end + i];
+            if (r < tile && c < tile) {
+                int i_end = find_condition(end_keys + b * max_end, max_end, static_cast<int64_t>(n) * M + m);
+                E_sh[i] = i_end >= 0 ? end_grads[b * max_end + i_end] : 0.0f;
+            } else {
+                E_sh[i] = E[idx3(b, n, m, N, M)];
             }
+        }
+    }
+    __syncthreads();
+
+    // phase 2
+    const int r = threadIdx.x;
+    const int n = n0 + r;
+    for (int q = 2 * tile - 2; q >= 0; --q) {
+        int c = q - r;
+        int m = m0 + c;
+        if (r < tile && c >= 0 && c < tile && n < len_N && m < len_M) {
+            int i = r * cols + c;
+            float e = 0.0f;
+            for (int s = 0; s < S; ++s) {
+                int a_s = steps.a[s];
+                int b_s = steps.b[s];
+                if (n + a_s < len_N && m + b_s < len_M) {
+                    int j = i + a_s * cols + b_s;
+                    e += E_sh[j] * K_sh[j * S + s];
+                }
+            }
+            e += E_sh[i];  // end gradient (from phase 1)
+            E_sh[i] = e;
+        }
+        __syncthreads();
+    }
+
+    // phase 3
+    for (int i = threadIdx.x; i < tile * tile; i += blockDim.x) {
+        int r_i = i / tile;
+        int c_i = i % tile;
+        if (n0 + r_i < len_N && m0 + c_i < len_M) {
+            E[idx3(b, n0 + r_i, m0 + c_i, N, M)] = E_sh[r_i * cols + c_i];
+        }
+    }
+}
+
+// Cost and gradients of the end conditions of batch item blockIdx.x (single thread). With more than MAX_STEPS
+// end conditions, only the costs; endpoint_min_large_kernel computes the minimum.
+__global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float* __restrict__ D,
+                                        const int16_t* __restrict__ B_end,
+                                        const float* __restrict__ W_end, float* __restrict__ cost_end,
+                                        float* __restrict__ grad_end, float* __restrict__ cost_out,
+                                        float gamma, int min_func, const int32_t* __restrict__ num_end_conditions,
+                                        int N, int M, int max_end) {
+    int b = blockIdx.x;
+    int n_end = static_cast<int>(num_end_conditions[b]);
+    for (int i = 0; i < n_end; ++i) {
+        int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
+        int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
+        cost_end[b * max_end + i] = D[idx3(b, n, m, N, M)] + W_end[b * max_end + i] * C[idx3(b, n, m, N, M)];
+    }
+
+    if (max_end <= MAX_STEPS) {
+        float val = 0.0f;
+        float end_grads[MAX_STEPS];
+        min_dispatch_device(&cost_end[b * max_end], max_end, gamma, min_func, &val, end_grads);
+        cost_out[b] = val;
+        for (int i = 0; i < max_end; ++i) {
+            grad_end[b * max_end + i] = end_grads[i];
         }
     }
 }
 
 __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
-                                          float* __restrict__ GE,
+                                          float* __restrict__ grad_end,
                                           float* __restrict__ cost_out,
-                                          const int16_t* __restrict__ B_end,
                                           const int32_t* __restrict__ num_end_conditions,
-                                          float gamma, int min_func,
-                                          int N, int M, int max_end) {
+                                          float gamma, int min_func, int max_end) {
     int b = blockIdx.x;
     int tid = threadIdx.x;
     int n_end = static_cast<int>(num_end_conditions[b]);
@@ -676,10 +884,8 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
 
         float all_inf_grad = 1.0f / static_cast<float>(n_end);
         for (int i = tid; i < n_end; i += blockDim.x) {
-            int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
-            int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
             float grad = s_all_inf[0] ? all_inf_grad : (i == shared_min_idx ? 1.0f : 0.0f);
-            GE[idx3(b, n, m, N, M)] = grad;
+            grad_end[b * max_end + i] = grad;
         }
         return;
     }
@@ -719,9 +925,7 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
 
         float grad = 1.0f / static_cast<float>(n_end);
         for (int i = tid; i < n_end; i += blockDim.x) {
-            int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
-            int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
-            GE[idx3(b, n, m, N, M)] = grad;
+            grad_end[b * max_end + i] = grad;
         }
         return;
     }
@@ -761,8 +965,6 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
     __syncthreads();
 
     for (int i = tid; i < n_end; i += blockDim.x) {
-        int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
-        int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
         float v = cost_end[b * max_end + i];
         if (min_func == MINFUNC_SMOOTHMIN) {
             v = fminf(v, 1e20f);
@@ -772,49 +974,44 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
         if (min_func == MINFUNC_SMOOTHMIN) {
             grad = p * (1.0f - (v - shared_weighted) / gamma);
         }
-        GE[idx3(b, n, m, N, M)] = grad;
+        grad_end[b * max_end + i] = grad;
     }
 }
 
-__global__ void ddtw_backward_kernel(float* __restrict__ E, const float* __restrict__ GE,
-                                     const float* __restrict__ G, const float* __restrict__ K,
-                                     const float* __restrict__ grad_output, float* __restrict__ grad_C,
-                                     const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
-                                     const int16_t* __restrict__ step_sizes,
-                                     int B, int N, int M, int S, int number_of_diagonals) {
-    int b = blockIdx.x;
-    int tid = threadIdx.x;
-    int n_steps = S + 1;
+// Cell index (b, n, m) of thread idx in a grid over all B * N * M cells; false outside the active lengths.
+__device__ __forceinline__ bool cell_of_thread(int64_t idx, int B, int N, int M, const int16_t* __restrict__ list_N,
+                                               const int16_t* __restrict__ list_M, int& b, int& n, int& m) {
+    if (idx >= static_cast<int64_t>(B) * N * M) return false;
+    m = static_cast<int>(idx % M);
+    n = static_cast<int>((idx / M) % N);
+    b = static_cast<int>(idx / (static_cast<int64_t>(N) * M));
+    return n < list_N[b] && m < list_M[b];
+}
 
-    for (int p = 0; p < number_of_diagonals; ++p) {
-        int p_rev = number_of_diagonals - p - 1;
-        int n;
-        int m;
-        if (list_M[b] <= list_N[b]) {
-            m = tid;
-            n = p_rev - m;
-        } else {
-            n = tid;
-            m = p_rev - n;
-        }
+// G = dD/dC for all cells (only for store_debug).
+__global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restrict__ C, const float* __restrict__ D,
+        StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
+        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M, int B, int N, int M) {
+    int b, n, m;
+    if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
+    float grads[MAX_STEPS];
+    ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    G[idx3(b, n, m, N, M)] = ddtw_local_G(b, n, m, W, grads, steps.S);
+}
 
-        if (!(n < 0 || m < 0 || n >= list_N[b] || m >= list_M[b] || tid > p_rev)) {
-            float e = 0.0f;
-            for (int s = 0; s < S; ++s) {
-                int n_next = n + static_cast<int>(step_sizes[s * 2]);
-                int m_next = m + static_cast<int>(step_sizes[s * 2 + 1]);
-                if (n_next < list_N[b] && m_next < list_M[b]) {
-                    e += E[idx3(b, n_next, m_next, N, M)] * K[idx4(b, n_next, m_next, s, N, M, n_steps)];
-                }
-            }
-            e += GE[idx3(b, n, m, N, M)];
-            E[idx3(b, n, m, N, M)] = e;
-            grad_C[idx3(b, n, m, N, M)] = grad_output[b] * e * G[idx3(b, n, m, N, M)];
-        } else if (n >= 0 && m >= 0 && n < N && m < M && !(tid > p_rev)) {
-            grad_C[idx3(b, n, m, N, M)] = 0.0f;
-        }
-        __syncthreads();
-    }
+// grad_C = grad_output * E * G, in place in the buffer that holds E after the backward recursion.
+__global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, const float* __restrict__ grad_output,
+        const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
+        const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
+        float gamma, int min_func, const int16_t* __restrict__ list_N, const int16_t* __restrict__ list_M,
+        int B, int N, int M) {
+    int b, n, m;
+    if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
+    float grads[MAX_STEPS];
+    ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    float e = E_to_grad_C[idx3(b, n, m, N, M)];
+    E_to_grad_C[idx3(b, n, m, N, M)] = grad_output[b] * e * ddtw_local_G(b, n, m, W, grads, steps.S);
 }
 
 }  // namespace
@@ -825,7 +1022,7 @@ torch::Tensor mse_cost_forward_cuda(torch::Tensor X, torch::Tensor Y) {
     Y = Y.contiguous();
     int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto C = torch::empty({B, N, M}, X.options());
-    int total = B * N * M;
+    int64_t total = static_cast<int64_t>(B) * N * M;
     mse_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
     return C;
@@ -838,7 +1035,7 @@ torch::Tensor bce_cost_forward_cuda(torch::Tensor logX, torch::Tensor log1minusX
     Y = Y.contiguous();
     int B = logX.size(0), N = logX.size(1), D = logX.size(2), Q = logX.size(3), M = Y.size(1);
     auto C = torch::empty({B, N, M}, logX.options());
-    int total = B * N * M;
+    int64_t total = static_cast<int64_t>(B) * N * M;
     bce_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         logX.data_ptr<float>(), log1minusX.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
     return C;
@@ -850,7 +1047,7 @@ torch::Tensor ctc_cost_forward_cuda(torch::Tensor X, torch::Tensor Y) {
     Y = Y.contiguous();
     int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto C = torch::empty({B, N, M}, X.options());
-    int total = B * N * M;
+    int64_t total = static_cast<int64_t>(B) * N * M;
     ctc_cost_forward_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), Y.data_ptr<float>(), C.data_ptr<float>(), total, N, M, D, Q);
     return C;
@@ -955,8 +1152,8 @@ std::vector<torch::Tensor> mse_cost_backward_cuda(torch::Tensor X, torch::Tensor
     int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int total_x = B * N * D * Q;
-    int total_y = B * M * D * Q;
+    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
+    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
     mse_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
     mse_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -976,8 +1173,8 @@ std::vector<torch::Tensor> bce_cost_backward_cuda(torch::Tensor X, torch::Tensor
     int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int total_x = B * N * D * Q;
-    int total_y = B * M * D * Q;
+    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
+    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
     bce_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
     bce_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -993,14 +1190,121 @@ std::vector<torch::Tensor> ctc_cost_backward_cuda(torch::Tensor X, torch::Tensor
     int B = X.size(0), N = X.size(1), D = X.size(2), Q = X.size(3), M = Y.size(1);
     auto grad_X = torch::empty_like(X);
     auto grad_Y = torch::empty_like(Y);
-    int total_x = B * N * D * Q;
-    int total_y = B * M * D * Q;
+    int64_t total_x = static_cast<int64_t>(B) * N * D * Q;
+    int64_t total_y = static_cast<int64_t>(B) * M * D * Q;
     ctc_grad_x_kernel<<<ceil_div(total_x, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         Y.data_ptr<float>(), grad_C.data_ptr<float>(), grad_X.data_ptr<float>(), total_x, N, M, D, Q);
     ctc_grad_y_kernel<<<ceil_div(total_y, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         X.data_ptr<float>(), grad_C.data_ptr<float>(), grad_Y.data_ptr<float>(), total_y, N, M, D, Q);
     return {grad_X, grad_Y};
 }
+
+namespace {
+
+// Keys of the boundary conditions [B, K, 2] sorted per batch item (see find_condition), and the permutation
+// that sorts them (stable, so duplicate conditions keep their order). With K == 1 nothing is sorted and the
+// permutation is undefined.
+std::pair<torch::Tensor, torch::Tensor> sorted_condition_keys(const torch::Tensor& conditions,
+                                                              const torch::Tensor& num_conditions,
+                                                              const torch::Tensor& list_N, const torch::Tensor& list_M,
+                                                              int M, bool check_range) {
+    int B = conditions.size(0);
+    int K = conditions.size(1);
+    auto keys = torch::empty({B, K}, conditions.options().dtype(torch::kLong));
+    int64_t total = static_cast<int64_t>(B) * K;
+    if (total > 0) {
+        condition_keys_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+            conditions.data_ptr<int16_t>(), num_conditions.data_ptr<int32_t>(), list_N.data_ptr<int16_t>(),
+            list_M.data_ptr<int16_t>(), keys.data_ptr<int64_t>(), B, K, M, check_range);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    if (K <= 1) {
+        return {keys, torch::Tensor()};
+    }
+    auto sorted = keys.sort(/*stable=*/true, /*dim=*/1, /*descending=*/false);
+    return {std::get<0>(sorted).contiguous(), std::get<1>(sorted)};
+}
+
+// Values per condition [B, K] in the order of the sorted keys.
+torch::Tensor in_key_order(const torch::Tensor& values, const torch::Tensor& order) {
+    return order.defined() ? values.gather(1, order).contiguous() : values.contiguous();
+}
+
+// Step sizes from a [S, 2] tensor (on any device; a CPU tensor avoids a device synchronization). The tiled
+// wavefront needs steps that move forward: both components >= 0, not both 0.
+Steps make_steps(const torch::Tensor& step_sizes) {
+    TORCH_CHECK(step_sizes.dim() == 2 && step_sizes.size(1) == 2, "step_sizes must have shape [S, 2]");
+    auto host = step_sizes.to(torch::kCPU, torch::kInt32).contiguous();
+    auto a = host.accessor<int32_t, 2>();
+    Steps steps{};
+    steps.S = static_cast<int>(host.size(0));
+    TORCH_CHECK(steps.S >= 1 && steps.S + 1 <= MAX_STEPS, "the number of steps must be in [1, ", MAX_STEPS - 1, "]");
+    for (int s = 0; s < steps.S; ++s) {
+        TORCH_CHECK(a[s][0] >= 0 && a[s][1] >= 0 && a[s][0] + a[s][1] > 0,
+                    "dDTW needs step sizes with non-negative components that are not both zero");
+        steps.a[s] = a[s][0];
+        steps.b[s] = a[s][1];
+        steps.max_a = std::max(steps.max_a, steps.a[s]);
+        steps.max_b = std::max(steps.max_b, steps.b[s]);
+    }
+    return steps;
+}
+
+// Launch configuration of the tile kernels. The requested tile is halved until the shared memory of the
+// forward and backward kernel fits in MAX_SHARED_BYTES (only relevant for large tiles or steps).
+struct TileConfig {
+    int tile, threads;
+    size_t forward_bytes, backward_bytes;
+};
+
+TileConfig tile_config(int64_t tile_size, const Steps& steps) {
+    TORCH_CHECK(tile_size >= 1 && tile_size <= 1024, "tile_size must be in [1, 1024]");
+    TileConfig cfg{static_cast<int>(tile_size), 0, 0, 0};
+    while (true) {
+        size_t region = static_cast<size_t>(cfg.tile + steps.max_a) * (cfg.tile + steps.max_b);  // tile and halo
+        cfg.forward_bytes = (region + static_cast<size_t>(cfg.tile) * cfg.tile * (steps.S + 2)) * sizeof(float);
+        cfg.backward_bytes = region * (steps.S + 1) * sizeof(float);
+        if (std::max(cfg.forward_bytes, cfg.backward_bytes) <= MAX_SHARED_BYTES) {
+            // phase 1 is parallel over the tile and halo cells: up to one thread per cell, at least tile
+            cfg.threads = std::max(cfg.tile, std::min(STAGED_THREADS, 32 * ceil_div(static_cast<int64_t>(region), 32)));
+            return cfg;
+        }
+        TORCH_CHECK(cfg.tile > 1, "step sizes too large for the shared memory of the dDTW kernels");
+        cfg.tile /= 2;
+    }
+}
+
+// Calls launch(tile_diag, first_tile_row, grid) for every anti-diagonal of tiles, in forward or reverse order.
+template <typename Launch>
+void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, Launch launch) {
+    int tiles_N = ceil_div(N, tile);
+    int tiles_M = ceil_div(M, tile);
+    int num_diags = tiles_N + tiles_M - 1;
+    for (int k = 0; k < num_diags; ++k) {
+        int tile_diag = reverse ? num_diags - 1 - k : k;
+        int first = std::max(0, tile_diag - (tiles_M - 1));
+        int last = std::min(tile_diag, tiles_N - 1);
+        launch(tile_diag, first, dim3(B, last - first + 1));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
+StepWeights make_step_weights(const torch::Tensor& W, int B, int N, int M, int S) {
+    CHECK_CUDA(W); CHECK_FLOAT(W);
+    TORCH_CHECK(W.dim() == 4 && W.size(0) == B && W.size(1) == N && W.size(2) == M && W.size(3) == S,
+                "step weights must have shape [B, N, M, S] (an expanded view is fine)");
+    return StepWeights{W.data_ptr<float>(), W.stride(0), W.stride(1), W.stride(2), W.stride(3)};
+}
+
+void check_lengths(const torch::Tensor& list_N, const torch::Tensor& list_M, int B, int N, int M) {
+    CHECK_CUDA(list_N); CHECK_CUDA(list_M); CHECK_INT16(list_N); CHECK_INT16(list_M);
+    TORCH_CHECK(list_N.numel() == B && list_M.numel() == B, "list_N and list_M must have shape [B]");
+    // lengths and boundary conditions are int16
+    TORCH_CHECK(N <= std::numeric_limits<int16_t>::max() && M <= std::numeric_limits<int16_t>::max(),
+                "dDTW supports sequence lengths up to ", std::numeric_limits<int16_t>::max());
+}
+
+}  // namespace
 
 std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                                              int64_t min_func,
@@ -1014,92 +1318,139 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                                              torch::Tensor num_start_conditions,
                                              torch::Tensor num_end_conditions,
                                              torch::Tensor W_start,
-                                             torch::Tensor W_end) {
-    CHECK_CUDA(C); CHECK_CUDA(step_sizes); CHECK_CUDA(W); CHECK_CUDA(list_N); CHECK_CUDA(list_M);
-    CHECK_CUDA(B_start); CHECK_CUDA(B_end); CHECK_CUDA(num_start_conditions); CHECK_CUDA(num_end_conditions); CHECK_CUDA(W_start); CHECK_CUDA(W_end);
-    CHECK_FLOAT(C); CHECK_FLOAT(W); CHECK_FLOAT(W_start); CHECK_FLOAT(W_end);
-    CHECK_INT32(num_start_conditions); CHECK_INT32(num_end_conditions);
+                                             torch::Tensor W_end,
+                                             int64_t tile_size,
+                                             bool store_G) {
+    CHECK_CUDA(C); CHECK_CUDA(B_start); CHECK_CUDA(B_end); CHECK_CUDA(num_start_conditions); CHECK_CUDA(num_end_conditions);
+    CHECK_CUDA(W_start); CHECK_CUDA(W_end);
+    CHECK_FLOAT(C); CHECK_FLOAT(W_start); CHECK_FLOAT(W_end);
+    CHECK_INT16(B_start); CHECK_INT16(B_end); CHECK_INT32(num_start_conditions); CHECK_INT32(num_end_conditions);
+    TORCH_CHECK(C.dim() == 3, "C must have shape [B, N, M]");
+    const at::cuda::OptionalCUDAGuard device_guard(C.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
     C = C.contiguous();
-    W = W.contiguous();
-    step_sizes = step_sizes.contiguous();
     list_N = list_N.contiguous();
     list_M = list_M.contiguous();
     B_start = B_start.contiguous();
     B_end = B_end.contiguous();
     num_start_conditions = num_start_conditions.contiguous();
     num_end_conditions = num_end_conditions.contiguous();
-    W_start = W_start.contiguous();
     W_end = W_end.contiguous();
 
-    int B = C.size(0), N = C.size(1), M = C.size(2), S = step_sizes.size(0);
+    int B = C.size(0), N = C.size(1), M = C.size(2);
     int max_start = B_start.size(1);
     int max_end = B_end.size(1);
-    int elements_per_diagonal = std::min(N, M);
-    int number_of_diagonals = N + M - 1;
-
-    TORCH_CHECK(elements_per_diagonal <= 1024, "min(N, M) must be <= 1024");
-    TORCH_CHECK(S + 1 <= MAX_STEPS, "number of steps + 1 exceeds MAX_STEPS");
+    check_lengths(list_N, list_M, B, N, M);
+    Steps steps = make_steps(step_sizes);
+    StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
     TORCH_CHECK(max_end <= MAX_STEPS || min_func != MINFUNC_SPARSEMIN,
-                "sparsemin with more than MAX_STEPS end conditions is not supported");
+                "sparsemin with more than ", MAX_STEPS, " end conditions is not supported");
+    float gamma_f = static_cast<float>(gamma);
+    int min_func_i = static_cast<int>(min_func);
 
-    auto C_start = torch::full_like(C, std::numeric_limits<float>::infinity());
-    auto GE = torch::zeros_like(C);
+    // start conditions outside the active lengths are ignored; end conditions are taken as given
+    auto start_sorted = sorted_condition_keys(B_start, num_start_conditions, list_N, list_M, M, /*check_range=*/true);
+    auto start_keys = start_sorted.first;
+    auto start_weights = in_key_order(W_start, start_sorted.second);
+    auto end_sorted = sorted_condition_keys(B_end, num_end_conditions, list_N, list_M, M, /*check_range=*/false);
+    auto end_keys = end_sorted.first;
     auto cost_end = torch::full({B, max_end}, std::numeric_limits<float>::infinity(), C.options());
     auto grad_end = torch::zeros({B, max_end}, C.options());
     auto D = torch::zeros_like(C);
-    auto G = torch::zeros_like(C);
-    auto K = torch::zeros({B, N, M, S + 1}, C.options());
     auto cost_out = torch::zeros({B}, C.options());
 
-    int start_total = B * max_start;
-    init_start_kernel<<<ceil_div(start_total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-        C.data_ptr<float>(), C_start.data_ptr<float>(), B_start.data_ptr<int16_t>(), W_start.data_ptr<float>(),
-        list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), num_start_conditions.data_ptr<int32_t>(), B, N, M, max_start);
-
-    ddtw_forward_kernel<<<B, elements_per_diagonal, 0, at::cuda::getCurrentCUDAStream()>>>(
-        C.data_ptr<float>(), D.data_ptr<float>(), G.data_ptr<float>(), GE.data_ptr<float>(), K.data_ptr<float>(),
-        W.data_ptr<float>(), C_start.data_ptr<float>(), B_end.data_ptr<int16_t>(), W_end.data_ptr<float>(),
-        cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
-        static_cast<float>(gamma), static_cast<int>(min_func), list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(),
-        step_sizes.data_ptr<int16_t>(), num_end_conditions.data_ptr<int32_t>(), B, N, M, S, max_end, number_of_diagonals);
-
+    auto cfg = tile_config(tile_size, steps);
+    for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/false, [&](int tile_diag, int first, dim3 grid) {
+        ddtw_forward_tile_kernel<<<grid, cfg.threads, cfg.forward_bytes, stream>>>(
+            C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
+            start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+    });
+    ddtw_forward_end_kernel<<<B, 1, 0, stream>>>(
+        C.data_ptr<float>(), D.data_ptr<float>(), B_end.data_ptr<int16_t>(),
+        W_end.data_ptr<float>(), cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
+        gamma_f, min_func_i, num_end_conditions.data_ptr<int32_t>(), N, M, max_end);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (max_end > MAX_STEPS) {
-        endpoint_min_large_kernel<<<B, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-            cost_end.data_ptr<float>(), GE.data_ptr<float>(), cost_out.data_ptr<float>(),
-            B_end.data_ptr<int16_t>(), num_end_conditions.data_ptr<int32_t>(),
-            static_cast<float>(gamma), static_cast<int>(min_func), N, M, max_end);
+        endpoint_min_large_kernel<<<B, THREADS_PER_BLOCK, 0, stream>>>(
+            cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
+            num_end_conditions.data_ptr<int32_t>(), gamma_f, min_func_i, max_end);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
-    return {cost_out, G, K, GE, D, C_start};
+    // end gradients in the order of the sorted end keys, for the backward pass
+    auto end_grads = in_key_order(grad_end, end_sorted.second);
+    torch::Tensor G;  // dD/dC per cell, only for store_debug
+    if (store_G) {
+        G = torch::zeros_like(C);
+        int64_t total = static_cast<int64_t>(B) * N * M;
+        ddtw_local_G_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
+            G.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps,
+            start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {cost_out, D, start_keys, start_weights, end_keys, end_grads, G};
 }
 
-std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor G,
-                                              torch::Tensor K,
-                                              torch::Tensor GE,
+std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
+                                              torch::Tensor D,
+                                              torch::Tensor W,
+                                              int64_t min_func,
+                                              double gamma,
+                                              torch::Tensor start_keys,
+                                              torch::Tensor start_weights,
+                                              torch::Tensor end_keys,
+                                              torch::Tensor end_grads,
                                               torch::Tensor grad_output,
                                               torch::Tensor list_N,
                                               torch::Tensor list_M,
-                                              torch::Tensor step_sizes) {
-    CHECK_CUDA(G); CHECK_CUDA(K); CHECK_CUDA(GE); CHECK_CUDA(grad_output); CHECK_CUDA(list_N); CHECK_CUDA(list_M); CHECK_CUDA(step_sizes);
-    CHECK_FLOAT(G); CHECK_FLOAT(K); CHECK_FLOAT(GE); CHECK_FLOAT(grad_output);
-    G = G.contiguous();
-    K = K.contiguous();
-    GE = GE.contiguous();
+                                              torch::Tensor step_sizes,
+                                              int64_t tile_size,
+                                              bool store_E) {
+    CHECK_CUDA(C); CHECK_CUDA(D); CHECK_CUDA(start_keys); CHECK_CUDA(start_weights);
+    CHECK_CUDA(end_keys); CHECK_CUDA(end_grads); CHECK_CUDA(grad_output);
+    CHECK_FLOAT(C); CHECK_FLOAT(D); CHECK_FLOAT(start_weights); CHECK_FLOAT(end_grads); CHECK_FLOAT(grad_output);
+    const at::cuda::OptionalCUDAGuard device_guard(C.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    C = C.contiguous();
+    D = D.contiguous();
+    start_keys = start_keys.contiguous();
+    start_weights = start_weights.contiguous();
+    end_keys = end_keys.contiguous();
+    end_grads = end_grads.contiguous();
     grad_output = grad_output.contiguous();
     list_N = list_N.contiguous();
     list_M = list_M.contiguous();
-    step_sizes = step_sizes.contiguous();
 
-    int B = G.size(0), N = G.size(1), M = G.size(2), S = step_sizes.size(0);
-    int elements_per_diagonal = std::min(N, M);
-    int number_of_diagonals = N + M - 1;
-    auto E = torch::zeros_like(G);
-    auto grad_C = torch::zeros_like(G);
+    int B = C.size(0), N = C.size(1), M = C.size(2);
+    int max_start = start_keys.size(1);
+    int max_end = end_keys.size(1);
+    check_lengths(list_N, list_M, B, N, M);
+    Steps steps = make_steps(step_sizes);
+    StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
+    float gamma_f = static_cast<float>(gamma);
+    int min_func_i = static_cast<int>(min_func);
+    auto E = torch::zeros_like(C);  // E during the recursion, grad_C after ddtw_backward_finalize_kernel
 
-    ddtw_backward_kernel<<<B, elements_per_diagonal, 0, at::cuda::getCurrentCUDAStream()>>>(
-        E.data_ptr<float>(), GE.data_ptr<float>(), G.data_ptr<float>(), K.data_ptr<float>(),
-        grad_output.data_ptr<float>(), grad_C.data_ptr<float>(), list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(),
-        step_sizes.data_ptr<int16_t>(), B, N, M, S, number_of_diagonals);
+    auto cfg = tile_config(tile_size, steps);
+    torch::Tensor E_copy;  // only for store_debug
+    for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, [&](int tile_diag, int first, dim3 grid) {
+        ddtw_backward_tile_kernel<<<grid, cfg.threads, cfg.backward_bytes, stream>>>(
+            E.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
+            C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
+            start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+    });
 
-    return {grad_C, E};
+    if (store_E) {
+        E_copy = E.clone();
+    }
+    int64_t total = static_cast<int64_t>(B) * N * M;
+    ddtw_backward_finalize_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
+        E.data_ptr<float>(), grad_output.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights,
+        steps, start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+        list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {E, E_copy};  // grad_C, E
 }

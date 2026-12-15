@@ -1,0 +1,372 @@
+"""Tests of the tiled CUDA dDTW kernels.
+
+1. Bit-identical to the untiled reference kernel (test/reference_implementations/ddtw_cuda_untiled) for softmin
+   and hardmin, which that kernel computes correctly: cost, grad_C and the store_debug matrices.
+2. smoothmin and sparsemin: independent of the tile size (the untiled kernel is no reference there: it loses
+   accuracy for long sequences).
+3. Sizes beyond the untiled kernel (min(N, M) > 1024) against the Numba CPU backend.
+4. Independence of the tile size (bit-identical), edge cases of the launch configuration and boundary
+   conditions, and 64-bit indexing (slow: needs ~18 GB of GPU memory, run with --runslow).
+"""
+
+import functools
+import importlib.util
+import warnings
+from pathlib import Path
+
+import pytest
+import torch
+
+warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"torch\.utils\.cpp_extension")
+warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"pkg_resources(\.|$)")
+
+from ddtw import CTC, dDTW, partial_matching, subSDTW
+from ddtw.backend.backend_cuda_cpp import _backend_CUDA_CPP as TiledBackend
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+
+STEPS = {
+    "default": ([[1, 0], [0, 1], [1, 1]], [1.0, 1.0, 1.0]),
+    "sym2": ([[1, 1], [2, 1], [1, 2]], [1.0, 1.5, 1.5]),
+    "five": ([[1, 0], [0, 1], [1, 1], [2, 1], [1, 2]], [1.0, 1.0, 2.0, 3.0, 3.0]),
+    "seven": ([[1, 0], [0, 1], [1, 1], [2, 1], [1, 2], [3, 1], [1, 3]], [1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]),
+    "many": ([[1, 0], [0, 1], [1, 1], [2, 1], [1, 2], [3, 1], [1, 3], [2, 3]],
+             [1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0]),
+    "big": ([[1, 1], [5, 1], [1, 7]], [1.0, 1.0, 1.0]),
+    "only_m": ([[0, 1], [1, 1]], [1.0, 1.0]),
+}
+DEBUG_MATRICES = ("D_matrix", "E_matrix", "G_matrix", "GE_matrix", "C_start_matrix", "H_matrix")
+
+
+@functools.lru_cache(maxsize=None)
+def _untiled_backend():
+    path = Path(__file__).resolve().parent / "reference_implementations" / "ddtw_cuda_untiled" / "backend.py"
+    spec = importlib.util.spec_from_file_location("ddtw_cuda_untiled_backend", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.get_extension()  # build once, up front
+    return module.UntiledCudaBackend
+
+
+def run(make_model, inputs, impl, store_debug=False, tile=None, dtype=torch.float32):
+    """Loss inputs -> per-item cost, grad of C (or X) and debug matrices, on the CPU.
+
+    impl: "tiled" (current CUDA backend), "untiled" (reference kernel) or "numba".
+    """
+    backend = "cpu_numba" if impl == "numba" else "cuda_cpp"
+    model = make_model(backend=backend, store_debug=store_debug, dtype_float=dtype)
+    core = {"tiled": TiledBackend, "untiled": _untiled_backend() if impl == "untiled" else None}.get(impl) or model.core
+    captured = {}
+
+    def compute(*args):
+        out = core.apply(*args)
+        captured["cost"] = out.detach().cpu()
+        return out
+
+    model.compute_dDTW = compute
+    device = "cpu" if impl == "numba" else "cuda"
+    kwargs, leaf = {}, None
+    for key, value in inputs.items():
+        if isinstance(value, torch.Tensor):
+            value = value.to(device)
+            if key in ("C", "X"):
+                value = value.to(dtype).detach().clone().requires_grad_(True)
+                leaf = value
+        kwargs[key] = value
+    previous_tile = TiledBackend.tile_size
+    if tile is not None:
+        TiledBackend.tile_size = tile
+    try:
+        model(**kwargs).backward()
+    finally:
+        TiledBackend.tile_size = previous_tile
+    result = {"cost": captured["cost"].float(), "grad": leaf.grad.detach().cpu().float()}
+    if store_debug:
+        for name in DEBUG_MATRICES:
+            result[name] = getattr(core, name).detach().cpu()
+    return result
+
+
+def bitwise_equal(a, b):
+    return a.shape == b.shape and torch.equal(a.contiguous().view(torch.int32), b.contiguous().view(torch.int32))
+
+
+def relative_error(a, b):
+    finite = torch.isfinite(b)
+    assert torch.equal(torch.isfinite(a), finite), "different cells are infinite"
+    return ((a[finite] - b[finite]).abs().max() / b[finite].abs().max().clamp_min(1e-30)).item()
+
+
+def masked(t, list_N, list_M):
+    """Cells outside the active lengths are not part of the result."""
+    t = t.clone()
+    for b in range(t.shape[0]):
+        t[b, int(list_N[b]):, :] = 0
+        t[b, :, int(list_M[b]):] = 0
+    return t
+
+
+def assert_bitwise_like_untiled(make_model, inputs, lengths, debug=True, tiles=(None,)):
+    reference = run(make_model, inputs, "untiled", store_debug=debug)
+    for tile in tiles:
+        for store_debug in ((True, False) if debug else (False,)):
+            result = run(make_model, inputs, "tiled", store_debug=store_debug, tile=tile)
+            names = ("cost", "grad") + (DEBUG_MATRICES if store_debug else ())
+            for name in names:
+                a, b = result[name], reference[name]
+                if name in DEBUG_MATRICES:
+                    a, b = masked(a, *lengths), masked(b, *lengths)
+                assert bitwise_equal(a, b), f"{name} differs (tile={tile}, store_debug={store_debug})"
+
+
+def dtw_model(min_function, gamma, steps="default"):
+    step_sizes, weights = STEPS[steps]
+    return functools.partial(dDTW, min_function=min_function, gamma=gamma, step_sizes=step_sizes,
+                             global_step_weights=weights, normalization="none")
+
+
+def full_lengths(B, N, M):
+    return torch.full((B,), N), torch.full((B,), M)
+
+
+# 1. bit-identical to the untiled kernel ------------------------------------------------------------------
+
+SHAPES = [(1, 1, 1), (2, 1, 40), (2, 40, 1), (3, 37, 53), (3, 53, 37), (4, 64, 64), (2, 7, 300), (2, 300, 7),
+          (1, 1024, 1024), (2, 900, 1024)]
+BITWISE_CASES = [(shape, min_function, steps) for shape in SHAPES for min_function in ("softmin", "hardmin")
+                 for steps in STEPS if shape[1] * shape[2] < 100_000 or steps in ("default", "big")]
+
+
+@pytest.mark.parametrize("shape,min_function,steps", BITWISE_CASES,
+                         ids=[f"{B}x{N}x{M}-{mf}-{st}" for (B, N, M), mf, st in BITWISE_CASES])
+def test_bitwise_like_untiled(shape, min_function, steps):
+    torch.manual_seed(0)
+    C = torch.rand(*shape) * 3
+    small = shape[1] * shape[2] <= 5000
+    assert_bitwise_like_untiled(dtw_model(min_function, 0.7, steps), {"C": C}, full_lengths(*shape),
+                                tiles=(None, 1, 8, 32) if small else (None,))
+
+
+@pytest.mark.parametrize("min_function", ["softmin", "hardmin"])
+def test_bitwise_variable_lengths_and_local_weights(min_function):
+    torch.manual_seed(1)
+    B, N, M = 5, 97, 131
+    C = torch.rand(B, N, M)
+    list_N = torch.tensor([97, 1, 50, 96, 33])
+    list_M = torch.tensor([131, 70, 1, 129, 33])
+    inputs = {"C": C, "list_N": list_N, "list_M": list_M}
+    assert_bitwise_like_untiled(dtw_model(min_function, 0.3), inputs, (list_N, list_M), tiles=(None, 5, 13, 64))
+    inputs["local_step_weights"] = torch.rand(B, N, M, 3) + 0.5
+    assert_bitwise_like_untiled(dtw_model(min_function, 0.3), inputs, (list_N, list_M), tiles=(None, 7))
+
+
+@pytest.mark.parametrize("min_function", ["softmin", "hardmin"])
+@pytest.mark.parametrize("gamma", [1e-3, 10.0])
+def test_bitwise_extreme_gamma(min_function, gamma):
+    torch.manual_seed(2)
+    C = torch.rand(2, 70, 90) * 100
+    assert_bitwise_like_untiled(dtw_model(min_function, gamma, "sym2"), {"C": C}, full_lengths(2, 70, 90))
+
+
+@pytest.mark.parametrize("min_function", ["softmin", "hardmin"])
+def test_bitwise_boundary_conditions(min_function):
+    torch.manual_seed(3)
+    B, N, M = 2, 40, 50
+    inputs = {
+        "C": torch.rand(B, N, M),
+        # distinct start conditions (the untiled kernel races on duplicates), padded second item
+        "B_start": torch.tensor([[[0, 0], [3, 0], [0, 4], [5, 0]], [[0, 0], [1, 1], [0, 0], [0, 0]]]),
+        "start_penalty": torch.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 1.5, 0.0, 0.0]]),
+        "num_start_conditions": torch.tensor([4, 2]),
+        # duplicate end condition in the second item
+        "B_end": torch.tensor([[[39, 49], [39, 40], [30, 49]], [[39, 49], [39, 49], [0, 0]]]),
+        "end_penalty": torch.tensor([[0.0, 1.0, 2.0], [0.0, 5.0, 0.0]]),
+        "num_end_conditions": torch.tensor([3, 2]),
+    }
+    assert_bitwise_like_untiled(dtw_model(min_function, 0.5), inputs, full_lengths(B, N, M), tiles=(None, 8))
+
+
+@pytest.mark.parametrize("min_function", ["softmin", "hardmin"])
+@pytest.mark.parametrize("shape", [(3, 50, 20), (2, 400, 1024), (2, 15, 15)])
+def test_bitwise_subsequence(min_function, shape):
+    # more than 32 end conditions: the large endpoint kernel
+    torch.manual_seed(4)
+    B, N, M = shape
+    list_N = torch.tensor([N] + [max(1, N // 2)] * (B - 1))
+    list_M = torch.full((B,), M)
+    make_model = functools.partial(subSDTW, min_function=min_function, gamma=0.5, normalization="none")
+    assert_bitwise_like_untiled(make_model, {"C": torch.rand(B, N, M), "list_N": list_N, "list_M": list_M},
+                                (list_N, list_M))
+
+
+@pytest.mark.parametrize("B,T,L", [(4, 64, 10), (2, 1024, 200), (3, 50, 1)])
+def test_bitwise_ctc(B, T, L):
+    torch.manual_seed(5)
+    X = torch.log_softmax(torch.randn(B, T, 6), -1)
+    Y = torch.randint(1, 6, (B, L))
+    Y[:, 1::3] = Y[:, ::3][:, :Y[:, 1::3].shape[1]]  # repeated labels
+    list_N = torch.tensor([T] + [T // 2] * (B - 1))
+    list_M = torch.tensor([L] + [max(1, L // 2)] * (B - 1))
+    make_model = functools.partial(CTC, blank_index=0, gamma=1.0)
+    assert_bitwise_like_untiled(make_model, {"X": X, "Y": Y, "list_N": list_N, "list_M": list_M},
+                                (list_N, 2 * list_M + 1), debug=False)
+
+
+def test_bitwise_partial_matching():
+    torch.manual_seed(6)
+    list_N, list_M = torch.tensor([60, 30, 1]), torch.tensor([45, 45, 20])
+    make_model = functools.partial(partial_matching, normalization="none")
+    assert_bitwise_like_untiled(make_model, {"C": torch.randn(3, 60, 45), "list_N": list_N, "list_M": list_M},
+                                (list_N, list_M), debug=False)
+
+
+# 2. smoothmin and sparsemin ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("min_function", ["smoothmin", "sparsemin"])
+def test_smooth_and_sparse_min_tile_independent(min_function):
+    torch.manual_seed(8)
+    C = torch.rand(2, 150, 170)
+    make_model = dtw_model(min_function, 0.5, "five")
+    reference = run(make_model, {"C": C}, "tiled", tile=16)
+    for tile in (1, 7, 32):
+        result = run(make_model, {"C": C}, "tiled", tile=tile)
+        assert bitwise_equal(result["cost"], reference["cost"]) and bitwise_equal(result["grad"], reference["grad"])
+
+
+# 3. beyond the untiled kernel: against Numba -------------------------------------------------------------
+
+LARGE_CASES = {
+    "softmin-varlen": (dtw_model("softmin", 0.5),
+                       lambda: {"C": torch.rand(3, 2500, 3000), "list_N": torch.tensor([2500, 1100, 2400]),
+                                "list_M": torch.tensor([3000, 2999, 1025])}),
+    "hardmin-varlen": (dtw_model("hardmin", 0.5),
+                       lambda: {"C": torch.rand(2, 2000, 2500), "list_N": torch.tensor([2000, 1500])}),
+    "softmin-sym2-local-weights": (dtw_model("softmin", 0.3, "sym2"),
+                                   lambda: {"C": torch.rand(2, 1500, 2500),
+                                            "local_step_weights": torch.rand(2, 1500, 2500, 3) + 0.5}),
+    "softmin-1x1x20000": (dtw_model("softmin", 1.0), lambda: {"C": torch.rand(1, 1, 20000)}),
+    "softmin-1x20000x3": (dtw_model("softmin", 1.0), lambda: {"C": torch.rand(1, 20000, 3)}),
+    "subSDTW-softmin": (functools.partial(subSDTW, gamma=0.5, normalization="none"),
+                        lambda: {"C": torch.rand(2, 2000, 1500), "list_N": torch.tensor([2000, 1800])}),
+    "CTC": (functools.partial(CTC, blank_index=0, gamma=1.0),
+            lambda: {"X": torch.log_softmax(torch.randn(2, 4000, 30), -1), "Y": torch.randint(1, 30, (2, 800)),
+                     "list_N": torch.tensor([4000, 3000]), "list_M": torch.tensor([800, 700])}),
+}
+
+
+@pytest.mark.parametrize("case", list(LARGE_CASES))
+def test_large_against_numba(case):
+    make_model, make_inputs = LARGE_CASES[case]
+    torch.manual_seed(9)
+    inputs = make_inputs()
+    reference = run(make_model, inputs, "numba")
+    result = run(make_model, inputs, "tiled")
+    # float32 accumulation along paths of thousands of cells (Numba accumulates partly in float64)
+    assert relative_error(result["cost"], reference["cost"]) < 5e-5
+    assert relative_error(result["grad"], reference["grad"]) < 1e-3
+    for tile in (5, 32):
+        tiled = run(make_model, inputs, "tiled", tile=tile)
+        assert bitwise_equal(tiled["grad"], result["grad"]), f"tile {tile} differs"
+
+
+# 4. edge cases -------------------------------------------------------------------------------------------
+
+def test_out_of_range_start_conditions_are_ignored():
+    # a start condition with m >= M must not alias to cell (n + 1, m - M)
+    torch.manual_seed(10)
+    inputs = {"C": torch.rand(2, 40, 50), "B_start": torch.tensor([[[0, 0], [0, 55]]] * 2),
+              "start_penalty": torch.ones(2, 2), "num_start_conditions": torch.tensor([2, 2])}
+    make_model = dtw_model("softmin", 0.5)
+    without = run(make_model, {"C": inputs["C"]}, "tiled")
+    result = run(make_model, inputs, "tiled")
+    assert bitwise_equal(result["cost"], without["cost"]) and bitwise_equal(result["grad"], without["grad"])
+
+
+def test_duplicate_start_conditions_use_the_last_one():
+    # like the Numba backend (the untiled kernel raced on duplicates)
+    torch.manual_seed(11)
+    inputs = {"C": torch.rand(2, 40, 50), "B_start": torch.tensor([[[0, 0], [3, 0], [3, 0]]] * 2),
+              "start_penalty": torch.tensor([[1.0, 2.0, 4.0]] * 2), "num_start_conditions": torch.tensor([3, 3])}
+    make_model = dtw_model("softmin", 0.5)
+    reference = run(make_model, inputs, "numba")
+    result = run(make_model, inputs, "tiled")
+    assert relative_error(result["cost"], reference["cost"]) < 1e-6
+    assert relative_error(result["grad"], reference["grad"]) < 1e-5
+
+
+def test_batch_larger_than_grid_y_limit():
+    # the batch is on gridDim.x; gridDim.y (tiles per anti-diagonal) is limited to 65535
+    torch.manual_seed(12)
+    inputs = {"C": torch.rand(70000, 9, 6)}
+    make_model = dtw_model("softmin", 0.5)
+    reference = run(make_model, inputs, "untiled")
+    result = run(make_model, inputs, "tiled")
+    assert bitwise_equal(result["cost"], reference["cost"]) and bitwise_equal(result["grad"], reference["grad"])
+
+
+def test_sequence_longer_than_int16_is_rejected():
+    # lengths and boundary conditions are int16: longer sequences must raise, not wrap around
+    model = dDTW(backend="cuda_cpp")
+    with pytest.raises(RuntimeError):
+        model(C=torch.rand(1, 2, 32768, device="cuda"))
+
+
+@pytest.mark.slow
+def test_64_bit_indexing():
+    # B * N * M > 2^31: the last batch item must give the same cost as on its own
+    if torch.cuda.mem_get_info()[0] < 20 * 2**30:
+        pytest.skip("needs ~20 GB of free GPU memory")
+    B, N, M = 3, 27000, 27000
+    torch.manual_seed(13)
+    C = torch.rand(B, N, M, device="cuda")
+    model = dDTW(gamma=1.0, normalization="none", backend="cuda_cpp")
+    costs = {}
+    original = model.compute_dDTW
+    model.compute_dDTW = lambda *args: costs.setdefault(len(costs), original(*args))
+    with torch.no_grad():
+        model(C=C)
+        last = C[B - 1:].clone()
+        del C
+        torch.cuda.empty_cache()
+        model(C=last)
+    assert torch.equal(costs[0][B - 1], costs[1][0])
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Local cost functions (CUDACost): tiled CUDA kernels against PyTorch in float64
+# ---------------------------------------------------------------------------------------------------------
+
+COST_SHAPES = [(1, 1, 1, 1, 1), (3, 70, 133, 5, 1), (2, 64, 64, 16, 1), (2, 130, 65, 3, 7), (1, 200, 300, 100, 1),
+               (300, 5, 7, 2, 1), (1, 1000, 17, 1, 1)]
+
+
+def _torch_cost(name, X, Y):
+    from ddtw.cost_function import get_cost_function
+    return get_cost_function(name, use_cuda=False)(X, Y)
+
+
+@pytest.mark.parametrize("name", ["MSE", "CTC", "BCE"])
+@pytest.mark.parametrize("shape", COST_SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_cost_function_against_torch(name, shape):
+    from ddtw.cost_function import CUDACost
+    B, N, M, D, Q = shape
+    g = torch.Generator().manual_seed(0)
+    if name == "MSE":
+        X, Y = torch.randn(B, N, D, Q, generator=g), torch.randn(B, M, D, Q, generator=g)
+    elif name == "CTC":
+        X, Y = torch.rand(B, N, D, Q, generator=g).log(), torch.rand(B, M, D, Q, generator=g)
+    else:  # probabilities away from 0 and 1, where BCE's gradient is steep
+        X, Y = 0.05 + 0.9 * torch.rand(B, N, D, Q, generator=g), torch.rand(B, M, D, Q, generator=g)
+    grad_C = torch.randn(B, N, M, generator=g)
+
+    results = []
+    for impl in ("cuda", "torch"):
+        device, dtype = ("cuda", torch.float32) if impl == "cuda" else ("cpu", torch.float64)
+        x = X.to(device, dtype).requires_grad_()
+        y = Y.to(device, dtype).requires_grad_()
+        C = CUDACost.apply(x, y, name) if impl == "cuda" else _torch_cost(name, x, y)
+        C.backward(grad_C.to(device, dtype))
+        results.append([t.detach().cpu().double() for t in (C, x.grad, y.grad)])
+    for label, ours, ref in zip(("C", "grad X", "grad Y"), *results):
+        scale = ref.abs().max().clamp(min=1.0)
+        assert ((ours - ref).abs().max() / scale) < 1e-5, f"{name} {label}"

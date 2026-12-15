@@ -38,15 +38,25 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                                              torch::Tensor num_start_conditions,
                                              torch::Tensor num_end_conditions,
                                              torch::Tensor W_start,
-                                             torch::Tensor W_end);
+                                             torch::Tensor W_end,
+                                             int64_t tile_size,
+                                             bool store_G);
 
-std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor G,
-                                              torch::Tensor K,
-                                              torch::Tensor GE,
+std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
+                                              torch::Tensor D,
+                                              torch::Tensor W,
+                                              int64_t min_func,
+                                              double gamma,
+                                              torch::Tensor start_keys,
+                                              torch::Tensor start_weights,
+                                              torch::Tensor end_keys,
+                                              torch::Tensor end_grads,
                                               torch::Tensor grad_output,
                                               torch::Tensor list_N,
                                               torch::Tensor list_M,
-                                              torch::Tensor step_sizes);
+                                              torch::Tensor step_sizes,
+                                              int64_t tile_size,
+                                              bool store_E);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mse_cost_forward", &mse_cost_forward_cuda, "MSE local-cost forward (CUDA)");
