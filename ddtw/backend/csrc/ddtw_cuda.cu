@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -176,6 +177,108 @@ __device__ void min_dispatch_device(float* d_dir, int n_steps, float gamma, int 
         smoothmin_device(d_dir, n_steps, gamma, val, grads);
     } else {
         sparsemin_device(d_dir, n_steps, gamma, val, grads);
+    }
+}
+
+// Minimum of the first n of d[NS] (n <= NS) with the minimum function MF fixed at compile time; with GRADS also
+// the gradients. The loops are fully unrolled, so d and grads stay in registers (the generic functions above
+// index their arrays at run time, which puts them in local memory). The arithmetic and its order are those of
+// the generic functions, so the results are bit-identical. MF == 0: the generic functions, dispatched on
+// min_func at run time (sparsemin, and more than 8 arguments).
+template <int MF, int NS, bool GRADS>
+__device__ __forceinline__ float local_min_t(float (&d)[NS], int n, float gamma, int min_func, float (&grads)[NS]) {
+    if constexpr (MF == 0) {
+        float val = 0.0f;
+        min_dispatch_device(d, n, gamma, min_func, &val, grads);
+        return val;
+    } else if constexpr (MF == MINFUNC_HARDMIN) {
+        bool all_inf = true;
+#pragma unroll
+        for (int i = 0; i < NS; ++i) {
+            if (i < n) all_inf = all_inf && isinf(d[i]);
+        }
+        if (all_inf) {
+            if constexpr (GRADS) {
+                float g = 1.0f / static_cast<float>(n);
+#pragma unroll
+                for (int i = 0; i < NS; ++i) grads[i] = g;
+            }
+            return INFINITY;
+        }
+        int min_index = 0;
+        float min_val = d[0];
+#pragma unroll
+        for (int i = 0; i < NS; ++i) {
+            if (i < n && d[i] < min_val) {
+                min_val = d[i];
+                min_index = i;
+            }
+        }
+        if constexpr (GRADS) {
+#pragma unroll
+            for (int i = 0; i < NS; ++i) grads[i] = i == min_index ? 1.0f : 0.0f;
+        }
+        return min_val;
+    } else {
+        static_assert(MF == MINFUNC_SOFTMIN || MF == MINFUNC_SMOOTHMIN, "no register implementation of sparsemin");
+        constexpr bool SMOOTH = MF == MINFUNC_SMOOTHMIN;
+        if constexpr (SMOOTH) {
+#pragma unroll
+            for (int i = 0; i < NS; ++i) {
+                if (i < n) d[i] = fminf(d[i], 1e20f);
+            }
+        }
+        // softmin
+        bool all_inf = true;
+#pragma unroll
+        for (int i = 0; i < NS; ++i) {
+            if (i < n) all_inf = all_inf && isinf(d[i]);
+        }
+        float soft_grad[NS];
+        float soft_val;
+        if (all_inf) {
+            soft_val = INFINITY;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) soft_grad[i] = 1.0f / static_cast<float>(n);
+        } else {
+            float min_d = INFINITY;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) {
+                if (i < n) min_d = fminf(min_d, d[i]);
+            }
+            float sum_exp = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) {
+                if (i < n) sum_exp += expf(-(d[i] - min_d) / gamma);
+            }
+            soft_val = -gamma * (-min_d / gamma + logf(sum_exp));
+            if (GRADS || SMOOTH) {
+#pragma unroll
+                for (int i = 0; i < NS; ++i) {
+                    if (i < n) soft_grad[i] = expf(-(d[i] - min_d) / gamma) / sum_exp;
+                }
+            }
+        }
+        if constexpr (!SMOOTH) {
+            if constexpr (GRADS) {
+#pragma unroll
+                for (int i = 0; i < NS; ++i) grads[i] = soft_grad[i];
+            }
+            return soft_val;
+        } else {
+            float val = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) {
+                if (i < n) val += d[i] * soft_grad[i];
+            }
+            if constexpr (GRADS) {
+#pragma unroll
+                for (int i = 0; i < NS; ++i) {
+                    if (i < n) grads[i] = soft_grad[i] * (1.0f - (d[i] - val) / gamma);
+                }
+            }
+            return val;
+        }
     }
 }
 
@@ -592,31 +695,49 @@ __global__ void condition_keys_kernel(const int16_t* __restrict__ conditions, co
     keys[idx] = valid ? static_cast<int64_t>(n) * M + m : std::numeric_limits<int64_t>::max();
 }
 
+// Loops over the NS argument slots of a cell's minimum are fully unrolled for the register paths of local_min_t
+// (NS <= 8); the generic path (NS == MAX_STEPS) keeps them as loops.
+template <int NS>
+constexpr int slot_unroll() { return NS <= 8 ? NS : 1; }
+// Number of slots to loop over with S steps: all NS (a constant trip count) for the unrolled paths, S + 1 for
+// the generic one.
+template <int NS>
+__device__ __forceinline__ int slot_count(int S) { return NS <= 8 ? NS : S + 1; }
+
 // Local minimum of cell (n, m), read from global memory: returns D[n, m] and the gradients of the minimum
 // function with respect to its arguments (one per step, then the start condition).
+template <int MF, int NS>
 __device__ __forceinline__ float ddtw_local_min(int b, int n, int m, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const Steps& steps, const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights,
-        int max_start, float gamma, int min_func, int N, int M, float* grads) {
-    float d_dir[MAX_STEPS];
+        int max_start, float gamma, int min_func, int N, int M, float (&grads)[NS]) {
+    float d_dir[NS];
     const int S = steps.S;
     float c = C[idx3(b, n, m, N, M)];
     int i_start = find_condition(start_keys + b * max_start, max_start, static_cast<int64_t>(n) * M + m);
-    for (int s = 0; s < S; ++s) {
-        int n_prev = n - steps.a[s];
-        int m_prev = m - steps.b[s];
-        d_dir[s] = (n_prev >= 0 && m_prev >= 0) ? W(b, n, m, s) * c + D[idx3(b, n_prev, m_prev, N, M)] : INFINITY;
+#pragma unroll slot_unroll<NS>()
+    for (int s = 0; s < slot_count<NS>(S); ++s) {
+        if (s < S) {
+            int n_prev = n - steps.a[s];
+            int m_prev = m - steps.b[s];
+            d_dir[s] = (n_prev >= 0 && m_prev >= 0) ? W(b, n, m, s) * c + D[idx3(b, n_prev, m_prev, N, M)] : INFINITY;
+        } else if (s == S) {
+            d_dir[s] = i_start >= 0 ? c * start_weights[b * max_start + i_start] : INFINITY;
+        }
     }
-    d_dir[S] = i_start >= 0 ? c * start_weights[b * max_start + i_start] : INFINITY;
-    float val = 0.0f;
-    min_dispatch_device(d_dir, S + 1, gamma, min_func, &val, grads);
-    return val;
+    return local_min_t<MF, NS, true>(d_dir, S + 1, gamma, min_func, grads);
 }
 
 // Derivative of D[n, m] with respect to C[n, m], from the local gradients.
-__device__ __forceinline__ float ddtw_local_G(int b, int n, int m, StepWeights W, const float* grads, int S) {
-    float g = grads[S];
-    for (int s = 0; s < S; ++s) {
-        g += grads[s] * W(b, n, m, s);
+template <int NS>
+__device__ __forceinline__ float ddtw_local_G(int b, int n, int m, StepWeights W, const float (&grads)[NS], int S) {
+    float g = 0.0f;
+#pragma unroll slot_unroll<NS>()
+    for (int s = 0; s < slot_count<NS>(S); ++s) {
+        if (s == S) g = grads[s];
+    }
+#pragma unroll slot_unroll<NS>()
+    for (int s = 0; s < slot_count<NS>(S); ++s) {
+        if (s < S) g += grads[s] * W(b, n, m, s);
     }
     return g;
 }
@@ -639,6 +760,7 @@ struct TilePosition {
 // wavefront over the tile's local anti-diagonals (thread r computes row r of the tile), with the arithmetic of
 // ddtw_local_min. Phase 3 writes D of the tile to global memory.
 // Shared memory: (tile + max_a) * (tile + max_b) + tile * tile * (S + 2) floats.
+template <int MF, int NS>
 __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __restrict__ D, StepWeights W,
         const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
@@ -695,17 +817,19 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
         if (r < tile && c >= 0 && c < tile && n < len_N && m < len_M) {
             int i = r * tile + c;
             float* d_cell = &D_sh[(r + max_a) * cols + (c + max_b)];
-            float d_dir[MAX_STEPS];
-            float grads[MAX_STEPS];
-            for (int s = 0; s < S; ++s) {
-                int a_s = steps.a[s];
-                int b_s = steps.b[s];
-                d_dir[s] = (n >= a_s && m >= b_s) ? W_sh[i * S + s] * C_sh[i] + d_cell[-(a_s * cols + b_s)] : INFINITY;
+            float d_dir[NS];
+            float grads[NS];  // unused by the register paths (value only)
+#pragma unroll slot_unroll<NS>()
+            for (int s = 0; s < slot_count<NS>(S); ++s) {
+                if (s < S) {
+                    int a_s = steps.a[s];
+                    int b_s = steps.b[s];
+                    d_dir[s] = (n >= a_s && m >= b_s) ? W_sh[i * S + s] * C_sh[i] + d_cell[-(a_s * cols + b_s)] : INFINITY;
+                } else if (s == S) {
+                    d_dir[s] = start_sh[i];
+                }
             }
-            d_dir[S] = start_sh[i];
-            float val = 0.0f;
-            min_dispatch_device(d_dir, S + 1, gamma, min_func, &val, grads);
-            *d_cell = val;
+            *d_cell = local_min_t<MF, NS, false>(d_dir, S + 1, gamma, min_func, grads);
         }
         __syncthreads();
     }
@@ -727,6 +851,7 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
 // Phase 2 runs the wavefront over the local anti-diagonals in reverse order (thread r computes row r of the
 // tile); it only combines E and K in shared memory. Phase 3 writes E of the tile to global memory.
 // Shared memory: R * (S + 1) floats with R = (tile + max_a) * (tile + max_b).
+template <int MF, int NS>
 __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* __restrict__ end_keys,
         const float* __restrict__ end_grads, int max_end, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
@@ -753,10 +878,11 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
         int n = n0 + r;
         int m = m0 + c;
         if (n < len_N && m < len_M) {
-            float grads[MAX_STEPS];
-            ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
-            for (int s = 0; s < S; ++s) {
-                K_sh[i * S + s] = grads[s];
+            float grads[NS];
+            ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+#pragma unroll slot_unroll<NS>()
+            for (int s = 0; s < slot_count<NS>(S); ++s) {
+                if (s < S) K_sh[i * S + s] = grads[s];
             }
             if (r < tile && c < tile) {
                 int i_end = find_condition(end_keys + b * max_end, max_end, static_cast<int64_t>(n) * M + m);
@@ -777,10 +903,11 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, const int64_t* 
         if (r < tile && c >= 0 && c < tile && n < len_N && m < len_M) {
             int i = r * cols + c;
             float e = 0.0f;
-            for (int s = 0; s < S; ++s) {
+#pragma unroll slot_unroll<NS>()
+            for (int s = 0; s < slot_count<NS>(S); ++s) {
                 int a_s = steps.a[s];
                 int b_s = steps.b[s];
-                if (n + a_s < len_N && m + b_s < len_M) {
+                if (s < S && n + a_s < len_N && m + b_s < len_M) {
                     int j = i + a_s * cols + b_s;
                     e += E_sh[j] * K_sh[j * S + s];
                 }
@@ -996,11 +1123,12 @@ __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restri
     int b, n, m;
     if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
     float grads[MAX_STEPS];
-    ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    ddtw_local_min<0, MAX_STEPS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
     G[idx3(b, n, m, N, M)] = ddtw_local_G(b, n, m, W, grads, steps.S);
 }
 
 // grad_C = grad_output * E * G, in place in the buffer that holds E after the backward recursion.
+template <int MF, int NS>
 __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, const float* __restrict__ grad_output,
         const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
         const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
@@ -1008,8 +1136,8 @@ __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, c
         int B, int N, int M) {
     int b, n, m;
     if (!cell_of_thread(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, B, N, M, list_N, list_M, b, n, m)) return;
-    float grads[MAX_STEPS];
-    ddtw_local_min(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    float grads[NS];
+    ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
     float e = E_to_grad_C[idx3(b, n, m, N, M)];
     E_to_grad_C[idx3(b, n, m, N, M)] = grad_output[b] * e * ddtw_local_G(b, n, m, W, grads, steps.S);
 }
@@ -1289,6 +1417,28 @@ void for_each_tile_diagonal(int B, int N, int M, int tile, bool reverse, Launch 
     }
 }
 
+// Calls f(mf, ns) with compile-time constants (std::integral_constant) MF and NS that select the implementation
+// of the minimum function in the kernels: register paths for softmin, smoothmin and hardmin with at most 4 or
+// 8 arguments (steps + start condition), else the generic functions (MF = 0, NS = MAX_STEPS).
+template <typename F>
+void dispatch_min_function(int min_func, int num_args, F&& f) {
+    auto with_slots = [&](auto mf) {
+        if (num_args <= 4) {
+            f(mf, std::integral_constant<int, 4>{});
+        } else if (num_args <= 8) {
+            f(mf, std::integral_constant<int, 8>{});
+        } else {
+            f(std::integral_constant<int, 0>{}, std::integral_constant<int, MAX_STEPS>{});
+        }
+    };
+    switch (min_func) {
+        case MINFUNC_SOFTMIN: with_slots(std::integral_constant<int, MINFUNC_SOFTMIN>{}); break;
+        case MINFUNC_SMOOTHMIN: with_slots(std::integral_constant<int, MINFUNC_SMOOTHMIN>{}); break;
+        case MINFUNC_HARDMIN: with_slots(std::integral_constant<int, MINFUNC_HARDMIN>{}); break;
+        default: f(std::integral_constant<int, 0>{}, std::integral_constant<int, MAX_STEPS>{}); break;
+    }
+}
+
 StepWeights make_step_weights(const torch::Tensor& W, int B, int N, int M, int S) {
     CHECK_CUDA(W); CHECK_FLOAT(W);
     TORCH_CHECK(W.dim() == 4 && W.size(0) == B && W.size(1) == N && W.size(2) == M && W.size(3) == S,
@@ -1360,11 +1510,15 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     auto cost_out = torch::zeros({B}, C.options());
 
     auto cfg = tile_config(tile_size, steps);
-    for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/false, [&](int tile_diag, int first, dim3 grid) {
-        ddtw_forward_tile_kernel<<<grid, cfg.threads, cfg.forward_bytes, stream>>>(
-            C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
-            start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+    dispatch_min_function(min_func_i, steps.S + 1, [&](auto mf, auto ns) {
+        constexpr int MF = decltype(mf)::value;
+        constexpr int NS = decltype(ns)::value;
+        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/false, [&](int tile_diag, int first, dim3 grid) {
+            ddtw_forward_tile_kernel<MF, NS><<<grid, cfg.threads, cfg.forward_bytes, stream>>>(
+                C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
+                start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+                list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+        });
     });
     ddtw_forward_end_kernel<<<B, 1, 0, stream>>>(
         C.data_ptr<float>(), D.data_ptr<float>(), B_end.data_ptr<int16_t>(),
@@ -1435,22 +1589,26 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
 
     auto cfg = tile_config(tile_size, steps);
     torch::Tensor E_copy;  // only for store_debug
-    for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, [&](int tile_diag, int first, dim3 grid) {
-        ddtw_backward_tile_kernel<<<grid, cfg.threads, cfg.backward_bytes, stream>>>(
-            E.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
-            C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
-            start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
-    });
+    dispatch_min_function(min_func_i, steps.S + 1, [&](auto mf, auto ns) {
+        constexpr int MF = decltype(mf)::value;
+        constexpr int NS = decltype(ns)::value;
+        for_each_tile_diagonal(B, N, M, cfg.tile, /*reverse=*/true, [&](int tile_diag, int first, dim3 grid) {
+            ddtw_backward_tile_kernel<MF, NS><<<grid, cfg.threads, cfg.backward_bytes, stream>>>(
+                E.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
+                C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
+                start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+                list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), N, M, cfg.tile, tile_diag, first);
+        });
 
-    if (store_E) {
-        E_copy = E.clone();
-    }
-    int64_t total = static_cast<int64_t>(B) * N * M;
-    ddtw_backward_finalize_kernel<<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
-        E.data_ptr<float>(), grad_output.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights,
-        steps, start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-        list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (store_E) {
+            E_copy = E.clone();
+        }
+        int64_t total = static_cast<int64_t>(B) * N * M;
+        ddtw_backward_finalize_kernel<MF, NS><<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
+            E.data_ptr<float>(), grad_output.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights,
+            steps, start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
+            list_N.data_ptr<int16_t>(), list_M.data_ptr<int16_t>(), B, N, M);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    });
     return {E, E_copy};  // grad_C, E
 }
