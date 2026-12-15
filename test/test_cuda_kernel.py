@@ -2,8 +2,8 @@
 
 1. Bit-identical to the untiled reference kernel (test/reference_implementations/ddtw_cuda_untiled) for softmin
    and hardmin, which that kernel computes correctly: cost, grad_C and the store_debug matrices.
-2. smoothmin and sparsemin: independent of the tile size (the untiled kernel is no reference there: it loses
-   accuracy for long sequences).
+2. smoothmin and sparsemin against a float64 computation (the untiled kernel loses accuracy there for long
+   sequences, see sparsemin_device in ddtw_cuda.cu).
 3. Sizes beyond the untiled kernel (min(N, M) > 1024) against the Numba CPU backend.
 4. Independence of the tile size (bit-identical), edge cases of the launch configuration and boundary
    conditions, and 64-bit indexing (slow: needs ~18 GB of GPU memory, run with --runslow).
@@ -220,7 +220,24 @@ def test_bitwise_partial_matching():
                                 (list_N, list_M), debug=False)
 
 
-# 2. smoothmin and sparsemin ----------------------------------------------------------------------------
+# 2. smoothmin and sparsemin against float64 --------------------------------------------------------------
+
+@pytest.mark.parametrize("min_function", ["smoothmin", "sparsemin"])
+@pytest.mark.parametrize("n", [256, 1500])
+@pytest.mark.parametrize("variant", ["dDTW", "subSDTW"])
+def test_smooth_and_sparse_min_against_float64(min_function, n, variant):
+    if variant == "subSDTW" and min_function == "sparsemin":
+        pytest.skip("sparsemin supports at most 32 end conditions")
+    torch.manual_seed(7)
+    C = torch.rand(2, n, n)
+    cls = dDTW if variant == "dDTW" else subSDTW
+    make_model = functools.partial(cls, min_function=min_function, gamma=0.5, normalization="none")
+    reference = run(make_model, {"C": C}, "numba", dtype=torch.float64)
+    result = run(make_model, {"C": C}, "tiled")
+    # float32 accuracy (the untiled kernel had sparsemin gradient errors of ~1e-1 at n = 1024)
+    assert relative_error(result["cost"], reference["cost"]) < 1e-5
+    assert relative_error(result["grad"], reference["grad"]) < 2e-3
+
 
 @pytest.mark.parametrize("min_function", ["smoothmin", "sparsemin"])
 def test_smooth_and_sparse_min_tile_independent(min_function):

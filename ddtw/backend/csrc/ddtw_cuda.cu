@@ -111,8 +111,16 @@ __device__ void sparsemin_device(const float* r, int n_features, float gamma, fl
         return;
     }
 
+    // Shift by the minimum: sparsemin(r) = min(r) + sparsemin(r - min(r)) with the same gradients. Without the
+    // shift, x = -r / gamma is large (r grows along the alignment path) while the projection threshold is of
+    // order 1, and float32 cancellation makes values and gradients inaccurate for long sequences.
+    float min_r = INFINITY;
     for (int i = 0; i < n_features; ++i) {
-        local_x[i] = (r[i] > 1e20f ? 1e20f : r[i]);
+        min_r = fminf(min_r, r[i]);
+    }
+    if (!isfinite(min_r)) min_r = 0.0f;
+    for (int i = 0; i < n_features; ++i) {
+        local_x[i] = (r[i] > 1e20f ? 1e20f : r[i]) - min_r;
         local_x[i] = -local_x[i] / gamma;
         local_u[i] = local_x[i];
     }
@@ -149,6 +157,7 @@ __device__ void sparsemin_device(const float* r, int n_features, float gamma, fl
         grads[i] = fmaxf(local_x[i] - theta, 0.0f);
         *val -= grads[i] * (local_x[i] - 0.5f * grads[i]) * gamma;
     }
+    *val += min_r;
 }
 
 __device__ void smoothmin_device(float* d_dir, int n_steps, float gamma, float* val, float* grads) {
@@ -159,12 +168,19 @@ __device__ void smoothmin_device(float* d_dir, int n_steps, float gamma, float* 
     }
     softmin_device(d_dir, n_steps, gamma, &soft_val, soft_grad);
 
-    *val = 0.0f;
+    // weighted mean relative to the minimum: d_i - val would cancel for large d (see sparsemin_device)
+    float min_d = INFINITY;
     for (int i = 0; i < n_steps; ++i) {
-        *val += d_dir[i] * soft_grad[i];
+        min_d = fminf(min_d, d_dir[i]);
     }
+    if (!isfinite(min_d)) min_d = 0.0f;
+    float rel = 0.0f;
     for (int i = 0; i < n_steps; ++i) {
-        grads[i] = soft_grad[i] * (1.0f - (d_dir[i] - *val) / gamma);
+        rel += (d_dir[i] - min_d) * soft_grad[i];
+    }
+    *val = min_d + rel;
+    for (int i = 0; i < n_steps; ++i) {
+        grads[i] = soft_grad[i] * (1.0f - ((d_dir[i] - min_d) - rel) / gamma);
     }
 }
 
@@ -266,18 +282,25 @@ __device__ __forceinline__ float local_min_t(float (&d)[NS], int n, float gamma,
             }
             return soft_val;
         } else {
-            float val = 0.0f;
+            // weighted mean relative to the minimum, as in smoothmin_device
+            float min_d = INFINITY;
 #pragma unroll
             for (int i = 0; i < NS; ++i) {
-                if (i < n) val += d[i] * soft_grad[i];
+                if (i < n) min_d = fminf(min_d, d[i]);
+            }
+            if (!isfinite(min_d)) min_d = 0.0f;
+            float rel = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) {
+                if (i < n) rel += (d[i] - min_d) * soft_grad[i];
             }
             if constexpr (GRADS) {
 #pragma unroll
                 for (int i = 0; i < NS; ++i) {
-                    if (i < n) grads[i] = soft_grad[i] * (1.0f - (d[i] - val) / gamma);
+                    if (i < n) grads[i] = soft_grad[i] * (1.0f - ((d[i] - min_d) - rel) / gamma);
                 }
             }
-            return val;
+            return min_d + rel;
         }
     }
 }
@@ -1066,7 +1089,7 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
         }
         float e = expf(-(v - shared_min) / gamma);
         local_sum += e;
-        local_weighted += v * e;
+        local_weighted += (v - shared_min) * e;  // relative to the minimum, see smoothmin_device
     }
     s_val[tid] = local_sum;
     s_aux[tid] = local_weighted;
@@ -1082,11 +1105,11 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
 
     if (tid == 0) {
         shared_sum = s_val[0];
-        shared_weighted = s_aux[0] / shared_sum;
+        shared_weighted = s_aux[0] / shared_sum;  // weighted mean minus shared_min
         if (min_func == MINFUNC_SOFTMIN) {
             cost_out[b] = -gamma * (-shared_min / gamma + logf(shared_sum));
         } else {
-            cost_out[b] = shared_weighted;
+            cost_out[b] = shared_min + shared_weighted;
         }
     }
     __syncthreads();
@@ -1099,7 +1122,7 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
         float p = expf(-(v - shared_min) / gamma) / shared_sum;
         float grad = p;
         if (min_func == MINFUNC_SMOOTHMIN) {
-            grad = p * (1.0f - (v - shared_weighted) / gamma);
+            grad = p * (1.0f - ((v - shared_min) - shared_weighted) / gamma);
         }
         grad_end[b * max_end + i] = grad;
     }

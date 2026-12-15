@@ -101,12 +101,19 @@ def _smoothmin(values, gamma, grads):
             values[i] = 1.0e20
 
     _softmin(values, gamma, grads)
-    value = 0.0
+    # weighted mean relative to the minimum: values[i] - value would cancel for large values
+    minimum = values[0]
+    for i in range(1, size):
+        if values[i] < minimum:
+            minimum = values[i]
+    if not math.isfinite(minimum):
+        minimum = 0.0
+    relative = 0.0
     for i in range(size):
-        value += values[i] * grads[i]
+        relative += (values[i] - minimum) * grads[i]
     for i in range(size):
-        grads[i] *= 1.0 - (values[i] - value) / gamma
-    return value
+        grads[i] *= 1.0 - ((values[i] - minimum) - relative) / gamma
+    return minimum + relative
 
 
 @njit(inline="always")
@@ -119,8 +126,16 @@ def _sparsemin(values, gamma, grads, sparsemin_sort_buffer):
             grads[i] = uniform
         return value
 
+    # shift by the minimum: sparsemin(v) = min(v) + sparsemin(v - min(v)) with the same gradients; without it,
+    # -v / gamma is large while the projection threshold is of order 1 (cancellation)
+    minimum = values[0]
+    for i in range(1, size):
+        if values[i] < minimum:
+            minimum = values[i]
+    if not math.isfinite(minimum):
+        minimum = 0.0
     for i in range(size):
-        capped = min(values[i], 1.0e20)
+        capped = min(values[i], 1.0e20) - minimum
         projected = -capped / gamma
         grads[i] = projected
         sparsemin_sort_buffer[i] = projected
@@ -152,7 +167,7 @@ def _sparsemin(values, gamma, grads, sparsemin_sort_buffer):
         projected = max(grads[i] - theta, 0.0)
         grads[i] = projected
         value -= projected * (projected + theta - 0.5 * projected) * gamma
-    return value
+    return value + minimum
 
 
 @njit(inline="always")
