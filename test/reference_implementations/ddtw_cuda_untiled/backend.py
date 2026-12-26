@@ -94,6 +94,7 @@ class UntiledCudaBackend(Function):
         # this kernel reads step sizes, lengths and boundary conditions as int16; the front-end now passes int32
         step_sizes, list_N, list_M, B_start, B_end = (t.to(torch.int16)
                                                       for t in (step_sizes, list_N, list_M, B_start, B_end))
+        step_sizes = step_sizes.to(C.device)  # this kernel needs them on the GPU; the front-end keeps them on the CPU
 
         cost_out, G, K, GE, D, C_start = ext.ddtw_forward(
             C,

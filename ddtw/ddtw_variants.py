@@ -546,6 +546,7 @@ class subSDTW(dDTW):
                 self.sub_Y,
                 self.compensate_subseq,
             )
+            num_conditions.ddtw_valid = True  # no range check in dDTW, which would synchronize with the GPU
         else:
             B_start = [[] for _ in range(B)]
             B_end = [[] for _ in range(B)]

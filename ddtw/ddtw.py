@@ -198,9 +198,10 @@ class dDTW(torch.nn.Module):
             )
         self.normalization = normalization
 
-        self.gamma = torch.tensor([gamma], device=self.device, dtype=self.dtype_float, requires_grad=False)
+        # gamma and step_sizes are read on the host: keeping them there avoids a GPU synchronization per forward
+        self.gamma = torch.tensor([gamma], dtype=self.dtype_float, requires_grad=False)
 
-        self.step_sizes = torch.tensor(step_sizes, device=self.device, dtype=torch.int32, requires_grad=False)
+        self.step_sizes = torch.tensor(step_sizes, dtype=torch.int32, requires_grad=False)
         if self.step_sizes.dim() != 2 or self.step_sizes.shape[1] != 2:
             raise ValueError("step_sizes must have shape (num_steps, 2)")
 
@@ -228,6 +229,8 @@ class dDTW(torch.nn.Module):
         return torch.as_tensor(data, device=self.device, dtype=dtype)
 
     def _prepare_boundary_conditions(self, boundary_conditions, penalties, num_conditions, default_boundary, default_penalty, B):
+        # counts marked as valid by a subclass (built together with the boundaries) need no check below
+        check_num_conditions = num_conditions is not None and not getattr(num_conditions, "ddtw_valid", False)
         if num_conditions is not None:
             num_conditions = self._as_fixed_tensor(num_conditions, torch.int32)
             if num_conditions.shape != torch.Size([B]):
@@ -275,7 +278,9 @@ class dDTW(torch.nn.Module):
             num_conditions = torch.as_tensor(num_conditions_list, device=self.device, dtype=torch.int32)
 
         max_conditions = boundary_tensor.shape[1]
-        if int(torch.max(num_conditions)) > max_conditions:
+        # only check counts passed by the caller (the others are valid by construction); reading a GPU tensor
+        # synchronizes
+        if check_num_conditions and int(torch.max(num_conditions)) > max_conditions:
             raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
         if penalties is None:
             weights = torch.full((B, max_conditions), default_penalty, device=self.device, dtype=self.dtype_float, requires_grad=False)
