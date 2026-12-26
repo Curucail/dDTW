@@ -1060,8 +1060,8 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
     }
 }
 
-// Cost and gradients of the end conditions of batch item blockIdx.x (single thread). With more than MAX_STEPS
-// end conditions, only the costs; endpoint_min_large_kernel computes the minimum.
+// Cost and gradients of the end conditions of batch item blockIdx.x. Up to MAX_STEPS conditions: single thread.
+// With more, the threads share the costs only; endpoint_min_large_kernel computes the minimum.
 __global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float* __restrict__ D,
                                         const int32_t* __restrict__ B_end,
                                         const float* __restrict__ W_end, float* __restrict__ cost_end,
@@ -1070,7 +1070,7 @@ __global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float
                                         int N, int M, int max_end) {
     int b = blockIdx.x;
     int n_end = static_cast<int>(num_end_conditions[b]);
-    for (int i = 0; i < n_end; ++i) {
+    for (int i = threadIdx.x; i < n_end; i += blockDim.x) {
         int n = static_cast<int>(B_end[(b * max_end + i) * 2]);
         int m = static_cast<int>(B_end[(b * max_end + i) * 2 + 1]);
         cost_end[b * max_end + i] = D[idx3(b, n, m, N, M)] + W_end[b * max_end + i] * C[idx3(b, n, m, N, M)];
@@ -1704,7 +1704,7 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                 list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first);
         });
     });
-    ddtw_forward_end_kernel<<<B, 1, 0, stream>>>(
+    ddtw_forward_end_kernel<<<B, max_end > MAX_STEPS ? THREADS_PER_BLOCK : 1, 0, stream>>>(
         C.data_ptr<float>(), D.data_ptr<float>(), B_end.data_ptr<int32_t>(),
         W_end.data_ptr<float>(), cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
         gamma_f, min_func_i, num_end_conditions.data_ptr<int32_t>(), N, M, max_end);

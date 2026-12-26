@@ -37,7 +37,6 @@
 import torch
 from .ddtw import dDTW
 from .backend.backend_cuda_cpp import compute_ctc_initialization, compute_subseq_initialization
-from itertools import product
 
 ####################### classical softDTW (SDTW) #################################
 class SDTW(dDTW):
@@ -888,20 +887,29 @@ class partial_matching(dDTW):
             M_max = C.shape[2]
 
         if list_N is None:
-            list_N = [N_max for _ in range(B)]
+            list_N = torch.full((B,), N_max, device=self.device, dtype=torch.int32)
+        else:
+            list_N = self._as_fixed_tensor(list_N, torch.int32)
         if list_M is None:
-            list_M = [M_max for _ in range(B)]
+            list_M = torch.full((B,), M_max, device=self.device, dtype=torch.int32)
+        else:
+            list_M = self._as_fixed_tensor(list_M, torch.int32)
 
-        # all cells of the cost matrix
-        I = []
-        for b in range(B):
-            I.append([[n,m] for n,m in product(range(list_N[b]), range(list_M[b]))])          
-        
+        # all cells of the cost matrix are start and end conditions, built on the device: the first
+        # list_N[b] * list_M[b] entries of item b are its cells in row-major order, the rest is padding
+        k = torch.arange(N_max * M_max, device=self.device, dtype=torch.int32).expand(B, -1)
+        num_conditions = list_N * list_M
+        cells = torch.stack((k // list_M[:, None], k % list_M[:, None]), dim=-1)
+        cells = cells * (k < num_conditions[:, None])[..., None]
+        num_conditions.ddtw_valid = True  # no range check in dDTW, which would synchronize with the GPU
+
         return super().forward(X=X,
                                Y=Y,
                                C=C,
                                list_N=list_N,
                                list_M=list_M,
-                               B_start=I,
-                               B_end=I)
+                               B_start=cells,
+                               B_end=cells,
+                               num_start_conditions=num_conditions,
+                               num_end_conditions=num_conditions)
 ###################################################################################

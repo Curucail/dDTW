@@ -5,11 +5,11 @@ import warnings
 import pytest
 import torch
 
-from ddtw.ddtw_variants import DTW, SDTW, smoothDTW, sparseDTW, subSDTW
+from ddtw.ddtw_variants import DTW, SDTW, partial_matching, smoothDTW, sparseDTW, subSDTW
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("cls", [SDTW, DTW, smoothDTW, sparseDTW, subSDTW])
+@pytest.mark.parametrize("cls", [SDTW, DTW, smoothDTW, sparseDTW, subSDTW, partial_matching])
 def test_no_synchronization(cls):
     X = torch.rand(2, 24, 4, device="cuda", requires_grad=True)
     Y = torch.rand(2, 12, 4, device="cuda")
