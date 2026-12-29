@@ -122,13 +122,18 @@ def _check_lengths(list_N, list_M, N_max, M_max):
             raise ValueError("%s must be between 1 and the padded sequence length %d" % (name, limit))
 
 
+def _check_num_conditions(num_conditions, conditions):
+    """Counts above the padded number of conditions would index out of bounds. Condition lists need no check here:
+    their counts have to match the lists."""
+    if num_conditions is None or not (conditions is None or isinstance(conditions, torch.Tensor)):
+        return
+    padded = 1 if conditions is None else conditions.shape[1]
+    if int(torch.as_tensor(num_conditions).max()) > padded:
+        raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
+
+
 # dDTW loss class
 class dDTW(torch.nn.Module):
-    partial_matching_cells = False  # set by partial_matching
-    # set by subclasses that check the caller's lengths themselves and then pass on lengths and conditions that they
-    # built, so that dDTW need not read them again
-    builds_conditions = False
-
     def __init__(self, 
                  cost_function = "MSE",
                  min_function = "softmin",
@@ -245,8 +250,6 @@ class dDTW(torch.nn.Module):
         return torch.as_tensor(data, device=self.device, dtype=dtype)
 
     def _prepare_boundary_conditions(self, boundary_conditions, penalties, num_conditions, default_boundary, default_penalty, B):
-        # only counts passed by the caller need the range check below (reading a GPU tensor synchronizes)
-        check_num_conditions = num_conditions is not None and not self.builds_conditions
         if num_conditions is not None:
             num_conditions = self._as_fixed_tensor(num_conditions, torch.int32)
             if num_conditions.shape != torch.Size([B]):
@@ -296,8 +299,6 @@ class dDTW(torch.nn.Module):
             num_conditions = torch.as_tensor(num_conditions_list, device=self.device, dtype=torch.int32)
 
         max_conditions = boundary_tensor.shape[1]
-        if check_num_conditions and int(torch.max(num_conditions)) > max_conditions:
-            raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
         if penalties is None:
             weights = torch.full((B, max_conditions), default_penalty, device=self.device, dtype=self.dtype_float, requires_grad=False)
         elif isinstance(penalties, torch.Tensor):
@@ -379,37 +380,40 @@ class dDTW(torch.nn.Module):
             Scalar batch-mean dDTW loss after the configured normalization.
         """
 
-        # cost matrix #####################################################################################
-        if X is not None:
-            X = X.to(device=self.device)
-        if Y is not None:
-            Y = Y.to(device=self.device)
-        if C is not None:
-            C = C.to(device=self.device)
+        C = self._cost_matrix(X, Y, C)
 
+        # check the caller's input; _forward relies on it
+        _check_lengths(list_N, list_M, C.shape[1], C.shape[2])
+        _check_num_conditions(num_start_conditions, B_start)
+        _check_num_conditions(num_end_conditions, B_end)
+
+        return self._forward(C, B_start=B_start, B_end=B_end, list_N=list_N, list_M=list_M,
+                             local_step_weights=local_step_weights, start_penalty=start_penalty,
+                             end_penalty=end_penalty, num_start_conditions=num_start_conditions,
+                             num_end_conditions=num_end_conditions)
+
+    def _cost_matrix(self, X, Y, C):
+        """C on the loss device, computed from X and Y if both are given."""
         if (X is not None) and (Y is not None):
+            X = X.to(device=self.device)
+            Y = Y.to(device=self.device)
             if (len(X.shape) == 3) and (len(Y.shape) == 3):
-                X_ = X[:,:,:,None]
-                Y_ = Y[:,:,:,None]
-                #print("expanded dim.")
-                C = self.cost_function(X_, Y_)
+                return self.cost_function(X[:,:,:,None], Y[:,:,:,None])
+            return self.cost_function(X, Y)
+        if C is None:
+            raise ValueError("Pass either X and Y, or a precomputed cost matrix C.")
+        return C.to(device=self.device)
 
-            else:
-                C = self.cost_function(X, Y)
-        else:
-            if C is None:
-                raise ValueError("Pass either X and Y, or a precomputed cost matrix C.")
-            
+    def _forward(self, C, B_start=None, B_end=None, list_N=None, list_M=None, local_step_weights=None,
+                 start_penalty=None, end_penalty=None, num_start_conditions=None, num_end_conditions=None,
+                 every_cell_is_start_and_end=False):
+        """The loss for a cost matrix on the loss device. Lengths and condition counts are not checked: forward
+        checks the caller's, and subclasses that build their own call this directly."""
         B = C.shape[0]
         N = C.shape[1]
         M = C.shape[2]
 
-        ##################################################################################################
-
         # sequence lengths ################################################################################
-        if not self.builds_conditions:
-            _check_lengths(list_N, list_M, N, M)
-
         if list_N is None:
             self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int32, requires_grad=False)
         else:
@@ -443,7 +447,7 @@ class dDTW(torch.nn.Module):
         ########################################################################################################
 
         # CUDA only: tell the kernels that every cell is a start and end condition
-        extra = ((True,) if self.partial_matching_cells and self.core is _backend_CUDA_CPP and not self.store_debug
+        extra = ((True,) if every_cell_is_start_and_end and self.core is _backend_CUDA_CPP and not self.store_debug
                  else ())
         dDTW_cost = self.compute_dDTW(C, self.min_function, self.gamma, self.step_sizes, self.step_weights, 
                                           self.list_N, self.list_M, self.B_start, self.B_end, self.num_start_conditions, self.num_end_conditions,
