@@ -1644,6 +1644,27 @@ torch::Tensor as_index_tensor(const torch::Tensor& t) {
     return t.to(torch::kInt32).contiguous();
 }
 
+// Sparsemin over more than MAX_STEPS end values [B, K] (inf beyond the conditions of an item): the algorithm of
+// sparsemin_device with tensor operations, as the sort does not fit into one kernel. Writes values and gradients to
+// cost_out [B] and grad_end [B, K]; no synchronization.
+void sparsemin_end_large(const torch::Tensor& cost_end, torch::Tensor& grad_end, torch::Tensor& cost_out, float gamma) {
+    const int64_t K = cost_end.size(1);
+    auto min_r = cost_end.amin(1, /*keepdim=*/true);
+    auto all_inf = ~(min_r <= 1e10f);
+    min_r = torch::where(all_inf, torch::zeros_like(min_r), min_r);
+    auto x = -(cost_end.clamp_max(1e20) - min_r) / gamma;
+    auto u = std::get<0>(x.sort(/*dim=*/1, /*descending=*/true));
+    auto cssv = u.cumsum(1) - 1.0;
+    auto k = torch::arange(1, K + 1, cost_end.options());
+    // number of values in the support: the leading k for which the condition holds
+    auto rho = (u - cssv / k > 0).to(torch::kInt32).cumprod(1).sum(1, /*keepdim=*/true).clamp_min(1);
+    auto theta = cssv.gather(1, rho - 1) / rho;
+    auto p = (x - theta).clamp_min(0);
+    auto val = -(p * (x - 0.5 * p) * gamma).sum(1, /*keepdim=*/true) - gamma / 2.0 + min_r;
+    cost_out.copy_(val.masked_fill(all_inf, std::numeric_limits<float>::infinity()).squeeze(1));
+    grad_end.copy_(torch::where(all_inf, torch::full_like(p, 1.0 / K), p));
+}
+
 }  // namespace
 
 std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
@@ -1685,8 +1706,6 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     check_lengths(list_N, list_M, B);
     Steps steps = make_steps(step_sizes);
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
-    TORCH_CHECK(max_end <= MAX_STEPS || min_func != MINFUNC_SPARSEMIN,
-                "sparsemin with more than ", MAX_STEPS, " end conditions is not supported");
     float gamma_f = static_cast<float>(gamma);
     int min_func_i = static_cast<int>(min_func);
 
@@ -1725,7 +1744,9 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
         W_end.data_ptr<float>(), cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
         gamma_f, min_func_i, num_end_conditions.data_ptr<int32_t>(), N, M, max_end);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (max_end > MAX_STEPS) {
+    if (max_end > MAX_STEPS && min_func_i == MINFUNC_SPARSEMIN) {
+        sparsemin_end_large(cost_end, grad_end, cost_out, gamma_f);
+    } else if (max_end > MAX_STEPS) {
         endpoint_min_large_kernel<<<B, THREADS_PER_BLOCK, 0, stream>>>(
             cost_end.data_ptr<float>(), grad_end.data_ptr<float>(), cost_out.data_ptr<float>(),
             num_end_conditions.data_ptr<int32_t>(), gamma_f, min_func_i, max_end);

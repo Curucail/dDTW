@@ -253,8 +253,6 @@ def test_fused_backward_like_unfused(min_function):
 @pytest.mark.parametrize("n", [256, 1500])
 @pytest.mark.parametrize("variant", ["dDTW", "subSDTW"])
 def test_smooth_and_sparse_min_against_float64(min_function, n, variant):
-    if variant == "subSDTW" and min_function == "sparsemin":
-        pytest.skip("sparsemin supports at most 32 end conditions")
     torch.manual_seed(7)
     C = torch.rand(2, n, n)
     cls = dDTW if variant == "dDTW" else subSDTW
@@ -262,6 +260,17 @@ def test_smooth_and_sparse_min_against_float64(min_function, n, variant):
     reference = run(make_model, {"C": C}, "numba", dtype=torch.float64)
     result = run(make_model, {"C": C}, "tiled")
     # float32 accuracy (the untiled kernel had sparsemin gradient errors of ~1e-1 at n = 1024)
+    assert relative_error(result["cost"], reference["cost"]) < 1e-5
+    assert relative_error(result["grad"], reference["grad"]) < 2e-3
+
+
+@pytest.mark.parametrize("gamma", [0.1, 100.0])  # few and many end cells in the support of sparsemin
+def test_sparsemin_many_ends_variable_lengths(gamma):
+    torch.manual_seed(9)
+    inputs = {"C": torch.rand(3, 300, 50), "list_N": torch.tensor([300, 33, 7]), "list_M": torch.tensor([50, 20, 3])}
+    make_model = functools.partial(subSDTW, min_function="sparsemin", gamma=gamma, normalization="none")
+    reference = run(make_model, inputs, "numba", dtype=torch.float64)
+    result = run(make_model, inputs, "tiled")
     assert relative_error(result["cost"], reference["cost"]) < 1e-5
     assert relative_error(result["grad"], reference["grad"]) < 2e-3
 
