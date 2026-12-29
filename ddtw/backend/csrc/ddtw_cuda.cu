@@ -757,7 +757,7 @@ __device__ __forceinline__ int slot_count(int S) { return NS <= 8 ? NS : S + 1; 
 template <int MF, int NS>
 __device__ __forceinline__ float ddtw_local_min(int b, int n, int m, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const Steps& steps, const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights,
-        int max_start, float gamma, int min_func, int N, int M, float (&grads)[NS], int len_M, bool partial_matching) {
+        int64_t max_start, float gamma, int min_func, int N, int M, float (&grads)[NS], int len_M, bool partial_matching) {
     float d_dir[NS];
     const int S = steps.S;
     float c = C[idx3(b, n, m, N, M)];
@@ -854,7 +854,7 @@ struct EdgeStrips {
 template <int MF, int NS>
 __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __restrict__ D, StepWeights W,
         const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
-        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const float* __restrict__ start_weights, int64_t max_start, float gamma, int min_func,
         const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
         int tile, int tile_diag, int first_tile_row, bool partial_matching) {
     extern __shared__ float shared[];
@@ -953,9 +953,9 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
 template <int MF, int NS>
 __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips strips,
         const float* __restrict__ grad_output, const int64_t* __restrict__ end_keys,
-        const float* __restrict__ end_grads, int max_end, const float* __restrict__ C, const float* __restrict__ D,
+        const float* __restrict__ end_grads, int64_t max_end, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
-        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const float* __restrict__ start_weights, int64_t max_start, float gamma, int min_func,
         const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
         int tile, int tile_diag, int first_tile_row, bool partial_matching) {
     extern __shared__ float shared[];
@@ -1075,7 +1075,7 @@ __global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float
                                         const float* __restrict__ W_end, float* __restrict__ cost_end,
                                         float* __restrict__ grad_end, float* __restrict__ cost_out,
                                         float gamma, int min_func, const int32_t* __restrict__ num_end_conditions,
-                                        int N, int M, int max_end) {
+                                        int N, int M, int64_t max_end) {
     int b = blockIdx.x;
     int n_end = static_cast<int>(num_end_conditions[b]);
     for (int i = threadIdx.x; i < n_end; i += blockDim.x) {
@@ -1099,7 +1099,7 @@ __global__ void endpoint_min_large_kernel(const float* __restrict__ cost_end,
                                           float* __restrict__ grad_end,
                                           float* __restrict__ cost_out,
                                           const int32_t* __restrict__ num_end_conditions,
-                                          float gamma, int min_func, int max_end) {
+                                          float gamma, int min_func, int64_t max_end) {
     int b = blockIdx.x;
     int tid = threadIdx.x;
     int n_end = static_cast<int>(num_end_conditions[b]);
@@ -1258,7 +1258,7 @@ __device__ __forceinline__ bool cell_of_thread(int64_t idx, int N, int M, const 
 // G = dD/dC for all cells (only for store_debug).
 __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
-        const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
+        const float* __restrict__ start_weights, int64_t max_start, float gamma, int min_func,
         const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int B, int N, int M) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int b, n, m;
@@ -1274,7 +1274,7 @@ __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restri
 template <int MF, int NS>
 __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, const float* __restrict__ grad_output,
         const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
-        const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
+        const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int64_t max_start,
         float gamma, int min_func, const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M,
         int B, int N, int M, bool partial_matching) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
