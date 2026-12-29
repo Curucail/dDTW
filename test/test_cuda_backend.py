@@ -1,4 +1,4 @@
-"""Tests of the tiled CUDA dDTW kernels.
+"""Tests of the CUDA backend: the tiled dDTW kernels, the local cost kernels and the input checks.
 
 1. Bit-identical to the untiled reference kernel (test/reference_implementations/ddtw_cuda_untiled) for softmin
    and hardmin, which that kernel computes correctly: cost, grad_C and the store_debug matrices.
@@ -7,6 +7,8 @@
 3. Sizes beyond the untiled kernel (min(N, M) > 1024) against the Numba CPU backend.
 4. Independence of the tile size (bit-identical), edge cases of the launch configuration and boundary
    conditions, and 64-bit indexing (slow: needs ~18 GB of GPU memory, run with --runslow).
+5. Local cost kernels against PyTorch in float64.
+6. Invalid inputs are rejected (lengths on every backend).
 """
 
 import functools

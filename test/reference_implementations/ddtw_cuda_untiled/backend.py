@@ -2,7 +2,7 @@
 
 One thread block per batch item computes the matrix anti-diagonal by anti-diagonal, one thread per cell, in
 global memory (so min(N, M) <= 1024), and stores the local gradients K, G and GE for the backward pass.
-test_cuda_kernel.py checks that the current tiled kernels give bit-identical results for softmin and hardmin.
+test_cuda_backend.py checks that the current tiled kernels give bit-identical results for softmin and hardmin.
 (smoothmin and sparsemin of this version suffer from float32 cancellation for long sequences, which the
 current kernels fix, so they are compared with a float64 computation instead.)
 
