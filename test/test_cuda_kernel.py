@@ -422,7 +422,7 @@ def test_64_bit_indexing():
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Local cost functions (CUDACost): tiled CUDA kernels against PyTorch in float64
+# Local cost functions of the CUDA backend (matrix products) against the element-wise ones in float64
 # ---------------------------------------------------------------------------------------------------------
 
 COST_SHAPES = [(1, 1, 1, 1, 1), (3, 70, 133, 5, 1), (2, 64, 64, 16, 1), (2, 130, 65, 3, 7), (1, 200, 300, 100, 1),
@@ -437,7 +437,7 @@ def _torch_cost(name, X, Y):
 @pytest.mark.parametrize("name", ["MSE", "CTC", "BCE"])
 @pytest.mark.parametrize("shape", COST_SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_cost_function_against_torch(name, shape):
-    from ddtw.cost_function import CUDACost
+    from ddtw.cost_function import get_cost_function
     B, N, M, D, Q = shape
     g = torch.Generator().manual_seed(0)
     if name == "MSE":
@@ -453,9 +453,46 @@ def test_cost_function_against_torch(name, shape):
         device, dtype = ("cuda", torch.float32) if impl == "cuda" else ("cpu", torch.float64)
         x = X.to(device, dtype).requires_grad_()
         y = Y.to(device, dtype).requires_grad_()
-        C = CUDACost.apply(x, y, name) if impl == "cuda" else _torch_cost(name, x, y)
+        C = get_cost_function(name, use_cuda=True)(x, y) if impl == "cuda" else _torch_cost(name, x, y)
         C.backward(grad_C.to(device, dtype))
         results.append([t.detach().cpu().double() for t in (C, x.grad, y.grad)])
     for label, ours, ref in zip(("C", "grad X", "grad Y"), *results):
         scale = ref.abs().max().clamp(min=1.0)
         assert ((ours - ref).abs().max() / scale) < 1e-5, f"{name} {label}"
+
+
+@pytest.mark.parametrize("name", ["MSE", "CTC", "BCE"])
+def test_cost_function_stays_float32_under_autocast(name):
+    from ddtw.cost_function import get_cost_function
+    X, Y = torch.rand(2, 9, 4, 1, device="cuda"), torch.rand(2, 5, 4, 1, device="cuda")
+    cost = get_cost_function(name, use_cuda=True)
+    with torch.autocast("cuda"):
+        C = cost(X, Y)
+    assert C.dtype == torch.float32 and torch.equal(C, cost(X, Y))
+
+
+@pytest.mark.parametrize("y", [0.0, 1.0])
+@pytest.mark.parametrize("x", [0.0, 1.0])
+def test_bce_cost_is_finite_at_0_and_1(x, y):
+    from ddtw.cost_function import get_cost_function
+    X = torch.full((1, 1, 1, 1), x, device="cuda", requires_grad=True)
+    C = get_cost_function("BCE", use_cuda=True)(X, torch.full((1, 1, 1, 1), y, device="cuda"))
+    C.sum().backward()
+    assert torch.isfinite(C).all() and torch.isfinite(X.grad).all()
+
+
+@pytest.mark.parametrize("name", ["list_N", "list_M"])
+@pytest.mark.parametrize("cls", ["subSDTW", "partial_matching"])
+def test_lengths_longer_than_the_input_are_rejected(cls, name):
+    import ddtw.ddtw_variants
+    model = getattr(ddtw.ddtw_variants, cls)(backend="cuda_cpp")
+    X, Y = torch.rand(2, 24, 4, device="cuda"), torch.rand(2, 12, 4, device="cuda")
+    with pytest.raises(ValueError, match=name):
+        model(X, Y, **{name: [30, 8]})
+
+
+def test_more_penalties_than_boundary_conditions_are_rejected():
+    model = dDTW(backend="cuda_cpp")
+    X, Y = torch.rand(2, 24, 4, device="cuda"), torch.rand(2, 12, 4, device="cuda")
+    with pytest.raises(ValueError, match="num_conditions"):
+        model(X, Y, B_end=torch.tensor([[[23, 11]], [[23, 11]]]), end_penalty=[[0.0] * 3, [0.0] * 3])

@@ -252,8 +252,10 @@ class dDTW(torch.nn.Module):
             boundary_tensor = boundary_conditions.detach().to(device=self.device, dtype=torch.int32)
             if num_conditions is None:
                 if penalties is not None and not isinstance(penalties, torch.Tensor):
-                    num_conditions = torch.as_tensor([len(batch_penalties) for batch_penalties in penalties],
-                                                     device=self.device, dtype=torch.int32)
+                    counts = [len(batch_penalties) for batch_penalties in penalties]
+                    if max(counts) > boundary_tensor.shape[1]:
+                        raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
+                    num_conditions = torch.as_tensor(counts, device=self.device, dtype=torch.int32)
                 else:
                     num_conditions = torch.full((B,), boundary_tensor.shape[1], device=self.device, dtype=torch.int32, requires_grad=False)
         else:
