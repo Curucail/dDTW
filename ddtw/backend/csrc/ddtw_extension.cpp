@@ -40,7 +40,8 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                                              torch::Tensor W_start,
                                              torch::Tensor W_end,
                                              int64_t tile_size,
-                                             bool store_G);
+                                             bool store_G,
+                                             bool partial_matching);
 
 std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
                                               torch::Tensor D,
@@ -56,7 +57,8 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
                                               torch::Tensor list_M,
                                               torch::Tensor step_sizes,
                                               int64_t tile_size,
-                                              bool store_E);
+                                              bool store_E,
+                                              bool partial_matching);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mse_cost_forward", &mse_cost_forward_cuda, "MSE local-cost forward (CUDA)");

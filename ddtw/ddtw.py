@@ -113,6 +113,8 @@ def _backend_device(backend, cuda_device):
 
 # dDTW loss class
 class dDTW(torch.nn.Module):
+    partial_matching_cells = False  # set by partial_matching
+
     def __init__(self, 
                  cost_function = "MSE",
                  min_function = "softmin",
@@ -425,7 +427,10 @@ class dDTW(torch.nn.Module):
 
         dDTW_cost = self.compute_dDTW(C, self.min_function, self.gamma, self.step_sizes, self.step_weights, 
                                           self.list_N, self.list_M, self.B_start, self.B_end, self.num_start_conditions, self.num_end_conditions,
-                                         self.W_start, self.W_end, self.store_debug)
+                                         self.W_start, self.W_end, self.store_debug,
+                                         # CUDA only: tell the kernels that every cell is a start and end condition
+                                         *([True] if self.partial_matching_cells and self.core is _backend_CUDA_CPP
+                                           and not self.store_debug else []))
 
         if self.normalization == "N":
             dDTW_cost_mean = torch.mean(dDTW_cost/self.list_N)

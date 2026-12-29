@@ -735,6 +735,14 @@ __global__ void condition_keys_kernel(const int32_t* __restrict__ conditions, co
     keys[idx] = valid ? static_cast<int64_t>(n) * M + m : std::numeric_limits<int64_t>::max();
 }
 
+// Position of cell (n, m) in the boundary conditions, or -1. partial_matching: every active cell is a condition,
+// listed in row-major order, so the position follows from the indices and there is no key list to search.
+__device__ __forceinline__ int condition_index(bool partial_matching, const int64_t* __restrict__ keys, int b,
+                                               int count, int n, int m, int len_M, int M) {
+    if (partial_matching) return n * len_M + m;
+    return find_condition(keys + static_cast<int64_t>(b) * count, count, static_cast<int64_t>(n) * M + m);
+}
+
 // Loops over the NS argument slots of a cell's minimum are fully unrolled for the register paths of local_min_t
 // (NS <= 8); the generic path (NS == MAX_STEPS) keeps them as loops.
 template <int NS>
@@ -749,11 +757,11 @@ __device__ __forceinline__ int slot_count(int S) { return NS <= 8 ? NS : S + 1; 
 template <int MF, int NS>
 __device__ __forceinline__ float ddtw_local_min(int b, int n, int m, const float* __restrict__ C, const float* __restrict__ D,
         StepWeights W, const Steps& steps, const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights,
-        int max_start, float gamma, int min_func, int N, int M, float (&grads)[NS]) {
+        int max_start, float gamma, int min_func, int N, int M, float (&grads)[NS], int len_M, bool partial_matching) {
     float d_dir[NS];
     const int S = steps.S;
     float c = C[idx3(b, n, m, N, M)];
-    int i_start = find_condition(start_keys + b * max_start, max_start, static_cast<int64_t>(n) * M + m);
+    int i_start = condition_index(partial_matching, start_keys, b, max_start, n, m, len_M, M);
 #pragma unroll slot_unroll<NS>()
     for (int s = 0; s < slot_count<NS>(S); ++s) {
         if (s < S) {
@@ -848,7 +856,7 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
         const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
         const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
-        int tile, int tile_diag, int first_tile_row) {
+        int tile, int tile_diag, int first_tile_row, bool partial_matching) {
     extern __shared__ float shared[];
     const TilePosition pos(tile, tile_diag, first_tile_row);
     const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
@@ -873,7 +881,7 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
         int m = m0 + i % tile;
         if (n < len_N && m < len_M) {
             C_sh[i] = C[idx3(b, n, m, N, M)];
-            int i_start = find_condition(start_keys + b * max_start, max_start, static_cast<int64_t>(n) * M + m);
+            int i_start = condition_index(partial_matching, start_keys, b, max_start, n, m, len_M, M);
             start_sh[i] = i_start >= 0 ? C_sh[i] * start_weights[b * max_start + i_start] : INFINITY;
             for (int s = 0; s < S; ++s) {
                 W_sh[i * S + s] = W(b, n, m, s);
@@ -949,7 +957,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
         StepWeights W, const __grid_constant__ Steps steps, const int64_t* __restrict__ start_keys,
         const float* __restrict__ start_weights, int max_start, float gamma, int min_func,
         const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M, int N, int M,
-        int tile, int tile_diag, int first_tile_row) {
+        int tile, int tile_diag, int first_tile_row, bool partial_matching) {
     extern __shared__ float shared[];
     const TilePosition pos(tile, tile_diag, first_tile_row);
     const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
@@ -982,13 +990,13 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
         int m = m0 + c;
         if (n < len_N && m < len_M) {
             float grads[NS];
-            ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+            ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads, len_M, partial_matching);
 #pragma unroll slot_unroll<NS>()
             for (int s = 0; s < slot_count<NS>(S); ++s) {
                 if (s < S) K_sh[i * S + s] = grads[s];
             }
             if (r < tile && c < tile) {
-                int i_end = find_condition(end_keys + b * max_end, max_end, static_cast<int64_t>(n) * M + m);
+                int i_end = condition_index(partial_matching, end_keys, b, max_end, n, m, len_M, M);
                 E_sh[i] = i_end >= 0 ? end_grads[b * max_end + i_end] : 0.0f;
                 if (fused) G_sh[r * tile + c] = ddtw_local_G(b, n, m, W, grads, S);
             }
@@ -1256,7 +1264,8 @@ __global__ void ddtw_local_G_kernel(float* __restrict__ G, const float* __restri
     int b, n, m;
     if (idx >= static_cast<int64_t>(B) * N * M || !cell_of_thread(idx, N, M, list_N, list_M, b, n, m)) return;
     float grads[MAX_STEPS];
-    ddtw_local_min<0, MAX_STEPS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    ddtw_local_min<0, MAX_STEPS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads,
+                                 list_M[b], false);
     G[idx3(b, n, m, N, M)] = ddtw_local_G(b, n, m, W, grads, steps.S);
 }
 
@@ -1267,7 +1276,7 @@ __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, c
         const float* __restrict__ C, const float* __restrict__ D, StepWeights W, const __grid_constant__ Steps steps,
         const int64_t* __restrict__ start_keys, const float* __restrict__ start_weights, int max_start,
         float gamma, int min_func, const int32_t* __restrict__ list_N, const int32_t* __restrict__ list_M,
-        int B, int N, int M) {
+        int B, int N, int M, bool partial_matching) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<int64_t>(B) * N * M) return;
     int b, n, m;
@@ -1276,7 +1285,7 @@ __global__ void ddtw_backward_finalize_kernel(float* __restrict__ E_to_grad_C, c
         return;
     }
     float grads[NS];
-    ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads);
+    ddtw_local_min<MF, NS>(b, n, m, C, D, W, steps, start_keys, start_weights, max_start, gamma, min_func, N, M, grads, list_M[b], partial_matching);
     float e = E_to_grad_C[idx3(b, n, m, N, M)];
     E_to_grad_C[idx3(b, n, m, N, M)] = grad_output[b] * e * ddtw_local_G(b, n, m, W, grads, steps.S);
 }
@@ -1651,7 +1660,8 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
                                              torch::Tensor W_start,
                                              torch::Tensor W_end,
                                              int64_t tile_size,
-                                             bool store_G) {
+                                             bool store_G,
+                                             bool partial_matching) {
     CHECK_CUDA(C); CHECK_CUDA(B_start); CHECK_CUDA(B_end); CHECK_CUDA(num_start_conditions); CHECK_CUDA(num_end_conditions);
     CHECK_CUDA(W_start); CHECK_CUDA(W_end);
     CHECK_FLOAT(C); CHECK_FLOAT(W_start); CHECK_FLOAT(W_end);
@@ -1681,10 +1691,16 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
     int min_func_i = static_cast<int>(min_func);
 
     // start conditions outside the active lengths are ignored; end conditions are taken as given
-    auto start_sorted = sorted_condition_keys(B_start, num_start_conditions, list_N, list_M, M, /*check_range=*/true);
+    TORCH_CHECK(!(partial_matching && store_G), "partial_matching does not support store_debug");
+    auto no_keys = [&]() {
+        return std::make_pair(torch::empty({B, 0}, list_N.options().dtype(torch::kLong)), torch::Tensor());
+    };
+    auto start_sorted = partial_matching ? no_keys() :
+        sorted_condition_keys(B_start, num_start_conditions, list_N, list_M, M, /*check_range=*/true);
     auto start_keys = start_sorted.first;
     auto start_weights = in_key_order(W_start, start_sorted.second);
-    auto end_sorted = sorted_condition_keys(B_end, num_end_conditions, list_N, list_M, M, /*check_range=*/false);
+    auto end_sorted = partial_matching ? no_keys() :
+        sorted_condition_keys(B_end, num_end_conditions, list_N, list_M, M, /*check_range=*/false);
     auto end_keys = end_sorted.first;
     auto cost_end = torch::full({B, max_end}, std::numeric_limits<float>::infinity(), C.options());
     auto grad_end = torch::zeros({B, max_end}, C.options());
@@ -1701,7 +1717,7 @@ std::vector<torch::Tensor> ddtw_forward_cuda(torch::Tensor C,
             launch_kernel(ddtw_forward_tile_kernel<MF, NS>, grid, cfg.threads, cfg.forward_bytes, stream, pdl,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first);
+                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first, partial_matching);
         });
     });
     ddtw_forward_end_kernel<<<B, max_end > MAX_STEPS ? THREADS_PER_BLOCK : 1, 0, stream>>>(
@@ -1745,7 +1761,8 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
                                               torch::Tensor list_M,
                                               torch::Tensor step_sizes,
                                               int64_t tile_size,
-                                              bool store_E) {
+                                              bool store_E,
+                                              bool partial_matching) {
     CHECK_CUDA(C); CHECK_CUDA(D); CHECK_CUDA(start_keys); CHECK_CUDA(start_weights);
     CHECK_CUDA(end_keys); CHECK_CUDA(end_grads); CHECK_CUDA(grad_output);
     CHECK_FLOAT(C); CHECK_FLOAT(D); CHECK_FLOAT(start_weights); CHECK_FLOAT(end_grads); CHECK_FLOAT(grad_output);
@@ -1763,8 +1780,8 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
     list_M = as_index_tensor(list_M);
 
     int B = C.size(0), N = C.size(1), M = C.size(2);
-    int max_start = start_keys.size(1);
-    int max_end = end_keys.size(1);
+    int max_start = start_weights.size(1);
+    int max_end = end_grads.size(1);
     check_lengths(list_N, list_M, B);
     Steps steps = make_steps(step_sizes);
     StepWeights step_weights = make_step_weights(W, B, N, M, steps.S);
@@ -1808,7 +1825,7 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
                 E.data_ptr<float>(), strips, grad_output.data_ptr<float>(), end_keys.data_ptr<int64_t>(), end_grads.data_ptr<float>(), max_end,
                 C.data_ptr<float>(), D.data_ptr<float>(), step_weights, steps, start_keys.data_ptr<int64_t>(),
                 start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first);
+                list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), N, M, cfg.tile, tile_diag, first, partial_matching);
         });
 
         if (fused) return;
@@ -1819,7 +1836,7 @@ std::vector<torch::Tensor> ddtw_backward_cuda(torch::Tensor C,
         ddtw_backward_finalize_kernel<MF, NS><<<ceil_div(total, THREADS_PER_BLOCK), THREADS_PER_BLOCK, 0, stream>>>(
             E.data_ptr<float>(), grad_output.data_ptr<float>(), C.data_ptr<float>(), D.data_ptr<float>(), step_weights,
             steps, start_keys.data_ptr<int64_t>(), start_weights.data_ptr<float>(), max_start, gamma_f, min_func_i,
-            list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), B, N, M);
+            list_N.data_ptr<int32_t>(), list_M.data_ptr<int32_t>(), B, N, M, partial_matching);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return {E, E_copy};  // grad_C, E

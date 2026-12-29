@@ -88,6 +88,7 @@ class UntiledCudaBackend(Function):
         W_start,
         W_end,
         store_debug,
+        partial_matching=False,  # unused: the frozen reference always searches its lists
     ):
         ext = get_extension()
         gamma_value = float(gamma.item())
@@ -151,6 +152,7 @@ class UntiledCudaBackend(Function):
 
         return (
             grad_C,
+            None,
             None,
             None,
             None,

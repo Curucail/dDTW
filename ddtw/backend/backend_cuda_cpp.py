@@ -168,6 +168,7 @@ class _backend_CUDA_CPP(Function):
         W_start,
         W_end,
         store_debug,
+        partial_matching=False,
     ):
         ext = get_extension()
         gamma_value = float(gamma.item())
@@ -192,8 +193,10 @@ class _backend_CUDA_CPP(Function):
             W_end,
             tile_size,
             bool(store_debug),
+            partial_matching,
         )
 
+        ctx.partial_matching = partial_matching
         ctx.list_N = list_N
         ctx.list_M = list_M
         ctx.step_sizes = step_sizes
@@ -238,6 +241,7 @@ class _backend_CUDA_CPP(Function):
             ctx.step_sizes,
             ctx.tile_size,
             bool(ctx.store_debug),
+            ctx.partial_matching,
         )
 
         if ctx.store_debug:
@@ -246,6 +250,7 @@ class _backend_CUDA_CPP(Function):
 
         return (
             grad_C,
+            None,
             None,
             None,
             None,

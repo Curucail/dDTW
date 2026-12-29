@@ -783,6 +783,9 @@ class CTC(dDTW):
 
 ############################ partial matching #####################################
 class partial_matching(dDTW):
+    # every cell is a start and end condition (in row-major order), see condition_index in ddtw_cuda.cu
+    partial_matching_cells = True
+
     def __init__(self, 
                  cost_function = "CTC",
                  min_function="hardmin",
