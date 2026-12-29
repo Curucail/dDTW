@@ -486,16 +486,19 @@ def test_bce_cost_is_finite_at_0_and_1(x, y):
     assert torch.isfinite(C).all() and torch.isfinite(X.grad).all()
 
 
+@pytest.mark.parametrize("length", [30, 0])
+@pytest.mark.parametrize("backend", ["cuda_cpp", "cpu_numba", "torch"])
 @pytest.mark.parametrize("name", ["list_N", "list_M"])
 @pytest.mark.parametrize("cls", ["dDTW", "SDTW", "DTW", "smoothDTW", "sparseDTW", "subSDTW", "partial_matching", "CTC"])
-def test_lengths_longer_than_the_input_are_rejected(cls, name):
+def test_lengths_outside_the_input_are_rejected(cls, name, backend, length):
     import ddtw
-    model = getattr(ddtw, cls)(backend="cuda_cpp")
-    X, Y = torch.rand(2, 24, 4, device="cuda"), torch.rand(2, 12, 4, device="cuda")
+    model = getattr(ddtw, cls)(backend=backend)
+    device = "cuda" if backend == "cuda_cpp" else "cpu"
+    X, Y = torch.rand(2, 24, 4, device=device), torch.rand(2, 12, 4, device=device)
     if cls == "CTC":
-        Y = torch.randint(1, 4, (2, 12), device="cuda")
+        Y = torch.randint(1, 4, (2, 12), device=device)
     with pytest.raises(ValueError, match=name):
-        model(X, Y, **{name: [30, 8]})
+        model(X, Y, **{name: [length, 8]})
 
 
 def test_more_penalties_than_boundary_conditions_are_rejected():

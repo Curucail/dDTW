@@ -530,8 +530,9 @@ class subSDTW(dDTW):
             N_max = C.shape[1]
             M_max = C.shape[2]
 
+        _check_lengths(list_N, list_M, N_max, M_max)
+
         if self.backend == "cuda_cpp":
-            _check_lengths(list_N, list_M, N_max, M_max)
             list_N = (torch.full((B,), N_max, device=self.device, dtype=torch.int64)
                       if list_N is None else
                       torch.as_tensor(list_N, device=self.device, dtype=torch.int64))

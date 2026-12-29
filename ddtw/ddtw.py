@@ -112,11 +112,14 @@ def _backend_device(backend, cuda_device):
 
 
 def _check_lengths(list_N, list_M, N_max, M_max):
-    """Lengths longer than the padded sizes would index out of bounds, in the CUDA and Numba backends without an
+    """Lengths outside 1..padded size would index out of bounds, in the CUDA and Numba backends without an
     error. Reads the values, which synchronizes only if the caller passes the lengths as a GPU tensor."""
     for name, lengths, limit in (("list_N", list_N, N_max), ("list_M", list_M, M_max)):
-        if lengths is not None and int(torch.as_tensor(lengths).max()) > limit:
-            raise ValueError("%s cannot exceed the padded sequence length %d" % (name, limit))
+        if lengths is None:
+            continue
+        lengths = torch.as_tensor(lengths)
+        if int(lengths.min()) < 1 or int(lengths.max()) > limit:
+            raise ValueError("%s must be between 1 and the padded sequence length %d" % (name, limit))
 
 
 # dDTW loss class
