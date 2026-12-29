@@ -35,19 +35,10 @@
 ##################################################################################
 
 import torch
-from .ddtw import dDTW
+from .ddtw import dDTW, _check_lengths
 from .backend.backend_cuda_cpp import compute_ctc_initialization, compute_subseq_initialization
 
 ####################### classical softDTW (SDTW) #################################
-def _check_lengths(list_N, list_M, N_max, M_max):
-    """subSDTW and partial_matching build boundary conditions from the lengths, so longer ones than the padded
-    sizes would make the CUDA kernels access memory out of bounds. Reads the values, which synchronizes only if the
-    caller passes the lengths as a GPU tensor."""
-    for name, lengths, limit in (("list_N", list_N, N_max), ("list_M", list_M, M_max)):
-        if lengths is not None and int(torch.as_tensor(lengths).max()) > limit:
-            raise ValueError("%s cannot exceed the padded sequence length %d" % (name, limit))
-
-
 class SDTW(dDTW):
     def __init__(self, 
                  cost_function = "MSE",
@@ -619,6 +610,8 @@ class subSDTW(dDTW):
 
 ################################## CTC ############################################
 class CTC(dDTW):
+    builds_conditions = True
+
     # the algorithm assumes step sizes [(1,0), (1,1), (1,2)]
     def __init__(self, 
                  blank_penalty_weight = 1.0,
@@ -722,6 +715,7 @@ class CTC(dDTW):
         B = X.shape[0]
         N_max = X.shape[1]
         M_max = Y.shape[1]
+        _check_lengths(list_N, list_M, N_max, M_max)
         M_e = 2*M_max + 1
         device = torch.device(self.device)
         dtype = X.dtype

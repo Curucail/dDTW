@@ -111,10 +111,19 @@ def _backend_device(backend, cuda_device):
     return "cpu"
 
 
+def _check_lengths(list_N, list_M, N_max, M_max):
+    """Lengths longer than the padded sizes would index out of bounds, in the CUDA and Numba backends without an
+    error. Reads the values, which synchronizes only if the caller passes the lengths as a GPU tensor."""
+    for name, lengths, limit in (("list_N", list_N, N_max), ("list_M", list_M, M_max)):
+        if lengths is not None and int(torch.as_tensor(lengths).max()) > limit:
+            raise ValueError("%s cannot exceed the padded sequence length %d" % (name, limit))
+
+
 # dDTW loss class
 class dDTW(torch.nn.Module):
     partial_matching_cells = False  # set by partial_matching
-    # set by subclasses that build num_conditions themselves and validate the lengths they build it from
+    # set by subclasses that check the caller's lengths themselves and then pass on lengths and conditions that they
+    # built, so that dDTW need not read them again
     builds_conditions = False
 
     def __init__(self, 
@@ -395,6 +404,9 @@ class dDTW(torch.nn.Module):
         ##################################################################################################
 
         # sequence lengths ################################################################################
+        if not self.builds_conditions:
+            _check_lengths(list_N, list_M, N, M)
+
         if list_N is None:
             self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int32, requires_grad=False)
         else:

@@ -487,11 +487,13 @@ def test_bce_cost_is_finite_at_0_and_1(x, y):
 
 
 @pytest.mark.parametrize("name", ["list_N", "list_M"])
-@pytest.mark.parametrize("cls", ["subSDTW", "partial_matching"])
+@pytest.mark.parametrize("cls", ["dDTW", "SDTW", "DTW", "smoothDTW", "sparseDTW", "subSDTW", "partial_matching", "CTC"])
 def test_lengths_longer_than_the_input_are_rejected(cls, name):
-    import ddtw.ddtw_variants
-    model = getattr(ddtw.ddtw_variants, cls)(backend="cuda_cpp")
+    import ddtw
+    model = getattr(ddtw, cls)(backend="cuda_cpp")
     X, Y = torch.rand(2, 24, 4, device="cuda"), torch.rand(2, 12, 4, device="cuda")
+    if cls == "CTC":
+        Y = torch.randint(1, 4, (2, 12), device="cuda")
     with pytest.raises(ValueError, match=name):
         model(X, Y, **{name: [30, 8]})
 
