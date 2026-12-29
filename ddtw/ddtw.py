@@ -114,6 +114,8 @@ def _backend_device(backend, cuda_device):
 # dDTW loss class
 class dDTW(torch.nn.Module):
     partial_matching_cells = False  # set by partial_matching
+    # set by subclasses that build num_conditions themselves and validate the lengths they build it from
+    builds_conditions = False
 
     def __init__(self, 
                  cost_function = "MSE",
@@ -231,8 +233,8 @@ class dDTW(torch.nn.Module):
         return torch.as_tensor(data, device=self.device, dtype=dtype)
 
     def _prepare_boundary_conditions(self, boundary_conditions, penalties, num_conditions, default_boundary, default_penalty, B):
-        # counts marked as valid by a subclass (built together with the boundaries) need no check below
-        check_num_conditions = num_conditions is not None and not getattr(num_conditions, "ddtw_valid", False)
+        # only counts passed by the caller need the range check below (reading a GPU tensor synchronizes)
+        check_num_conditions = num_conditions is not None and not self.builds_conditions
         if num_conditions is not None:
             num_conditions = self._as_fixed_tensor(num_conditions, torch.int32)
             if num_conditions.shape != torch.Size([B]):
@@ -282,8 +284,6 @@ class dDTW(torch.nn.Module):
             num_conditions = torch.as_tensor(num_conditions_list, device=self.device, dtype=torch.int32)
 
         max_conditions = boundary_tensor.shape[1]
-        # only check counts passed by the caller (the others are valid by construction); reading a GPU tensor
-        # synchronizes
         if check_num_conditions and int(torch.max(num_conditions)) > max_conditions:
             raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
         if penalties is None:
@@ -427,12 +427,12 @@ class dDTW(torch.nn.Module):
             self.step_weights = self.global_step_weights.expand(B,N,M,-1)
         ########################################################################################################
 
+        # CUDA only: tell the kernels that every cell is a start and end condition
+        extra = ((True,) if self.partial_matching_cells and self.core is _backend_CUDA_CPP and not self.store_debug
+                 else ())
         dDTW_cost = self.compute_dDTW(C, self.min_function, self.gamma, self.step_sizes, self.step_weights, 
                                           self.list_N, self.list_M, self.B_start, self.B_end, self.num_start_conditions, self.num_end_conditions,
-                                         self.W_start, self.W_end, self.store_debug,
-                                         # CUDA only: tell the kernels that every cell is a start and end condition
-                                         *([True] if self.partial_matching_cells and self.core is _backend_CUDA_CPP
-                                           and not self.store_debug else []))
+                                         self.W_start, self.W_end, self.store_debug, *extra)
 
         if self.normalization == "N":
             dDTW_cost_mean = torch.mean(dDTW_cost/self.list_N)

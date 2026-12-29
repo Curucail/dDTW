@@ -423,6 +423,8 @@ class sparseDTW(dDTW):
 
 ########################### subsequence SDTW ######################################
 class subSDTW(dDTW):
+    builds_conditions = True
+
     def __init__(self, 
                  cost_function = "MSE",
                  min_function="softmin",
@@ -555,7 +557,6 @@ class subSDTW(dDTW):
                 self.sub_Y,
                 self.compensate_subseq,
             )
-            num_conditions.ddtw_valid = True  # no range check in dDTW, which would synchronize with the GPU
         else:
             B_start = [[] for _ in range(B)]
             B_end = [[] for _ in range(B)]
@@ -795,6 +796,7 @@ class CTC(dDTW):
 class partial_matching(dDTW):
     # every cell is a start and end condition (in row-major order), see condition_index in ddtw_cuda.cu
     partial_matching_cells = True
+    builds_conditions = True
 
     def __init__(self, 
                  cost_function = "CTC",
@@ -911,12 +913,10 @@ class partial_matching(dDTW):
             list_M = self._as_fixed_tensor(list_M, torch.int32)
 
         # all cells of the cost matrix are start and end conditions, built on the device: the first
-        # list_N[b] * list_M[b] entries of item b are its cells in row-major order, the rest is padding
+        # list_N[b] * list_M[b] entries of item b are its cells in row-major order, the rest is unused padding
         k = torch.arange(N_max * M_max, device=self.device, dtype=torch.int32).expand(B, -1)
         num_conditions = list_N * list_M
         cells = torch.stack((k // list_M[:, None], k % list_M[:, None]), dim=-1)
-        cells = cells * (k < num_conditions[:, None])[..., None]
-        num_conditions.ddtw_valid = True  # no range check in dDTW, which would synchronize with the GPU
 
         return super().forward(X=X,
                                Y=Y,

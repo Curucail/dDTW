@@ -34,66 +34,88 @@ __device__ __forceinline__ int64_t idx3(int b, int n, int m, int N, int M) {
     return (static_cast<int64_t>(b) * N + n) * M + m;
 }
 
-__device__ void softmin_device(const float* d_dir, int n_steps, float gamma, float* val, float* grads) {
-    bool all_inf = true;
-    for (int i = 0; i < n_steps; ++i) {
-        all_inf = all_inf && isinf(d_dir[i]);
-    }
+// The minimum functions act on the first n of d[NS] (n <= NS): they return the value and write the gradients. For
+// NS <= 8 the loops over the NS argument slots are fully unrolled, so d and grads stay in registers. NS == MAX_STEPS
+// keeps them as loops, indexed at run time.
+template <int NS>
+constexpr int slot_unroll() { return NS <= 8 ? NS : 1; }
+// the same inside the minimum functions, where partial unrolling of the run-time loops pays off
+template <int NS>
+constexpr int min_unroll() { return NS <= 8 ? NS : 4; }
+// Number of slots to loop over with S steps (S + 1 arguments): all NS (a constant trip count) if unrolled.
+template <int NS>
+__device__ __forceinline__ int slot_count(int S) { return NS <= 8 ? NS : S + 1; }
 
+// minimum of the first n of d, or 0 if it is not finite (the value the other arguments are shifted by)
+template <int NS>
+__device__ __forceinline__ float finite_min(const float (&d)[NS], int n) {
+    float min_d = INFINITY;
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) min_d = fminf(min_d, d[i]);
+    }
+    return isfinite(min_d) ? min_d : 0.0f;
+}
+
+template <int NS>
+__device__ __forceinline__ float softmin_device(const float (&d)[NS], int n, float gamma, float (&grads)[NS]) {
+    bool all_inf = true;
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) all_inf = all_inf && isinf(d[i]);
+    }
     if (all_inf) {
-        *val = INFINITY;
-        float g = 1.0f / static_cast<float>(n_steps);
-        for (int i = 0; i < n_steps; ++i) {
-            grads[i] = g;
-        }
-        return;
+#pragma unroll min_unroll<NS>()
+        for (int i = 0; i < slot_count<NS>(n - 1); ++i) grads[i] = 1.0f / static_cast<float>(n);
+        return INFINITY;
     }
 
     float min_d = INFINITY;
-    for (int i = 0; i < n_steps; ++i) {
-        min_d = fminf(min_d, d_dir[i]);
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) min_d = fminf(min_d, d[i]);
     }
-
     float sum_exp = 0.0f;
-    for (int i = 0; i < n_steps; ++i) {
-        sum_exp += expf(-(d_dir[i] - min_d) / gamma);
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) sum_exp += expf(-(d[i] - min_d) / gamma);
     }
-
-    *val = -gamma * (-min_d / gamma + logf(sum_exp));
-    for (int i = 0; i < n_steps; ++i) {
-        grads[i] = expf(-(d_dir[i] - min_d) / gamma) / sum_exp;
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) grads[i] = expf(-(d[i] - min_d) / gamma) / sum_exp;
     }
+    return -gamma * (-min_d / gamma + logf(sum_exp));
 }
 
-__device__ void hardmin_device(const float* d_dir, int n_steps, float* val, float* grads) {
+template <int NS>
+__device__ __forceinline__ float hardmin_device(const float (&d)[NS], int n, float (&grads)[NS]) {
     bool all_inf = true;
-    for (int i = 0; i < n_steps; ++i) {
-        all_inf = all_inf && isinf(d_dir[i]);
-        grads[i] = 0.0f;
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) all_inf = all_inf && isinf(d[i]);
     }
-
     if (all_inf) {
-        *val = INFINITY;
-        float g = 1.0f / static_cast<float>(n_steps);
-        for (int i = 0; i < n_steps; ++i) {
-            grads[i] = g;
-        }
-        return;
+#pragma unroll min_unroll<NS>()
+        for (int i = 0; i < slot_count<NS>(n - 1); ++i) grads[i] = 1.0f / static_cast<float>(n);
+        return INFINITY;
     }
 
     int min_index = 0;
-    float min_val = d_dir[0];
-    for (int i = 0; i < n_steps; ++i) {
-        if (d_dir[i] < min_val) {
-            min_val = d_dir[i];
+    float min_val = d[0];
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n && d[i] < min_val) {
+            min_val = d[i];
             min_index = i;
         }
     }
-    *val = min_val;
-    grads[min_index] = 1.0f;
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) grads[i] = i == min_index ? 1.0f : 0.0f;
+    return min_val;
 }
 
-__device__ void sparsemin_device(const float* r, int n_features, float gamma, float* val, float* grads) {
+template <int NS>
+__device__ void sparsemin_device(const float (&r)[NS], int n_features, float gamma, float* val, float (&grads)[NS]) {
     float local_x[MAX_STEPS];
     float local_u[MAX_STEPS];
     float local_cssv[MAX_STEPS];
@@ -114,11 +136,7 @@ __device__ void sparsemin_device(const float* r, int n_features, float gamma, fl
     // Shift by the minimum: sparsemin(r) = min(r) + sparsemin(r - min(r)) with the same gradients. Without the
     // shift, x = -r / gamma is large (r grows along the alignment path) while the projection threshold is of
     // order 1, and float32 cancellation makes values and gradients inaccurate for long sequences.
-    float min_r = INFINITY;
-    for (int i = 0; i < n_features; ++i) {
-        min_r = fminf(min_r, r[i]);
-    }
-    if (!isfinite(min_r)) min_r = 0.0f;
+    float min_r = finite_min(r, n_features);
     for (int i = 0; i < n_features; ++i) {
         local_x[i] = (r[i] > 1e20f ? 1e20f : r[i]) - min_r;
         local_x[i] = -local_x[i] / gamma;
@@ -160,148 +178,54 @@ __device__ void sparsemin_device(const float* r, int n_features, float gamma, fl
     *val += min_r;
 }
 
-__device__ void smoothmin_device(float* d_dir, int n_steps, float gamma, float* val, float* grads) {
-    float soft_val = 0.0f;
-    float soft_grad[MAX_STEPS];
-    for (int i = 0; i < n_steps; ++i) {
-        d_dir[i] = fminf(d_dir[i], 1e20f);
+// clamps d in place
+template <int NS>
+__device__ __forceinline__ float smoothmin_device(float (&d)[NS], int n, float gamma, float (&grads)[NS]) {
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) d[i] = fminf(d[i], 1e20f);
     }
-    softmin_device(d_dir, n_steps, gamma, &soft_val, soft_grad);
+    float soft_grad[NS];
+    softmin_device(d, n, gamma, soft_grad);
 
     // weighted mean relative to the minimum: d_i - val would cancel for large d (see sparsemin_device)
-    float min_d = INFINITY;
-    for (int i = 0; i < n_steps; ++i) {
-        min_d = fminf(min_d, d_dir[i]);
-    }
-    if (!isfinite(min_d)) min_d = 0.0f;
+    float min_d = finite_min(d, n);
     float rel = 0.0f;
-    for (int i = 0; i < n_steps; ++i) {
-        rel += (d_dir[i] - min_d) * soft_grad[i];
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) rel += (d[i] - min_d) * soft_grad[i];
     }
-    *val = min_d + rel;
-    for (int i = 0; i < n_steps; ++i) {
-        grads[i] = soft_grad[i] * (1.0f - ((d_dir[i] - min_d) - rel) / gamma);
+#pragma unroll min_unroll<NS>()
+    for (int i = 0; i < slot_count<NS>(n - 1); ++i) {
+        if (i < n) grads[i] = soft_grad[i] * (1.0f - ((d[i] - min_d) - rel) / gamma);
     }
+    return min_d + rel;
 }
 
-__device__ void min_dispatch_device(float* d_dir, int n_steps, float gamma, int min_func, float* val, float* grads) {
-    if (min_func == MINFUNC_SOFTMIN) {
-        softmin_device(d_dir, n_steps, gamma, val, grads);
-    } else if (min_func == MINFUNC_HARDMIN) {
-        hardmin_device(d_dir, n_steps, val, grads);
-    } else if (min_func == MINFUNC_SMOOTHMIN) {
-        smoothmin_device(d_dir, n_steps, gamma, val, grads);
-    } else {
-        sparsemin_device(d_dir, n_steps, gamma, val, grads);
-    }
+// the minimum function selected at run time
+template <int NS>
+__device__ __forceinline__ float min_dispatch_device(float (&d)[NS], int n, float gamma, int min_func,
+                                                     float (&grads)[NS]) {
+    if (min_func == MINFUNC_SOFTMIN) return softmin_device(d, n, gamma, grads);
+    if (min_func == MINFUNC_HARDMIN) return hardmin_device(d, n, grads);
+    if (min_func == MINFUNC_SMOOTHMIN) return smoothmin_device(d, n, gamma, grads);
+    float val = 0.0f;
+    sparsemin_device(d, n, gamma, &val, grads);
+    return val;
 }
 
-// Minimum of the first n of d[NS] (n <= NS) with the minimum function MF fixed at compile time; with GRADS also
-// the gradients. The loops are fully unrolled, so d and grads stay in registers (the generic functions above
-// index their arrays at run time, which puts them in local memory). The arithmetic and its order are those of
-// the generic functions, so the results are bit-identical. MF == 0: the generic functions, dispatched on
-// min_func at run time (sparsemin, and more than 8 arguments).
-template <int MF, int NS, bool GRADS>
+// Minimum with the function MF fixed at compile time, so that only its code is inlined into the tile kernels.
+// MF == 0: dispatched on min_func at run time (sparsemin, and more than 8 arguments).
+template <int MF, int NS>
 __device__ __forceinline__ float local_min_t(float (&d)[NS], int n, float gamma, int min_func, float (&grads)[NS]) {
-    if constexpr (MF == 0) {
-        float val = 0.0f;
-        min_dispatch_device(d, n, gamma, min_func, &val, grads);
-        return val;
+    if constexpr (MF == MINFUNC_SOFTMIN) {
+        return softmin_device(d, n, gamma, grads);
     } else if constexpr (MF == MINFUNC_HARDMIN) {
-        bool all_inf = true;
-#pragma unroll
-        for (int i = 0; i < NS; ++i) {
-            if (i < n) all_inf = all_inf && isinf(d[i]);
-        }
-        if (all_inf) {
-            if constexpr (GRADS) {
-                float g = 1.0f / static_cast<float>(n);
-#pragma unroll
-                for (int i = 0; i < NS; ++i) grads[i] = g;
-            }
-            return INFINITY;
-        }
-        int min_index = 0;
-        float min_val = d[0];
-#pragma unroll
-        for (int i = 0; i < NS; ++i) {
-            if (i < n && d[i] < min_val) {
-                min_val = d[i];
-                min_index = i;
-            }
-        }
-        if constexpr (GRADS) {
-#pragma unroll
-            for (int i = 0; i < NS; ++i) grads[i] = i == min_index ? 1.0f : 0.0f;
-        }
-        return min_val;
+        return hardmin_device(d, n, grads);
+    } else if constexpr (MF == MINFUNC_SMOOTHMIN) {
+        return smoothmin_device(d, n, gamma, grads);
     } else {
-        static_assert(MF == MINFUNC_SOFTMIN || MF == MINFUNC_SMOOTHMIN, "no register implementation of sparsemin");
-        constexpr bool SMOOTH = MF == MINFUNC_SMOOTHMIN;
-        if constexpr (SMOOTH) {
-#pragma unroll
-            for (int i = 0; i < NS; ++i) {
-                if (i < n) d[i] = fminf(d[i], 1e20f);
-            }
-        }
-        // softmin
-        bool all_inf = true;
-#pragma unroll
-        for (int i = 0; i < NS; ++i) {
-            if (i < n) all_inf = all_inf && isinf(d[i]);
-        }
-        float soft_grad[NS];
-        float soft_val;
-        if (all_inf) {
-            soft_val = INFINITY;
-#pragma unroll
-            for (int i = 0; i < NS; ++i) soft_grad[i] = 1.0f / static_cast<float>(n);
-        } else {
-            float min_d = INFINITY;
-#pragma unroll
-            for (int i = 0; i < NS; ++i) {
-                if (i < n) min_d = fminf(min_d, d[i]);
-            }
-            float sum_exp = 0.0f;
-#pragma unroll
-            for (int i = 0; i < NS; ++i) {
-                if (i < n) sum_exp += expf(-(d[i] - min_d) / gamma);
-            }
-            soft_val = -gamma * (-min_d / gamma + logf(sum_exp));
-            if (GRADS || SMOOTH) {
-#pragma unroll
-                for (int i = 0; i < NS; ++i) {
-                    if (i < n) soft_grad[i] = expf(-(d[i] - min_d) / gamma) / sum_exp;
-                }
-            }
-        }
-        if constexpr (!SMOOTH) {
-            if constexpr (GRADS) {
-#pragma unroll
-                for (int i = 0; i < NS; ++i) grads[i] = soft_grad[i];
-            }
-            return soft_val;
-        } else {
-            // weighted mean relative to the minimum, as in smoothmin_device
-            float min_d = INFINITY;
-#pragma unroll
-            for (int i = 0; i < NS; ++i) {
-                if (i < n) min_d = fminf(min_d, d[i]);
-            }
-            if (!isfinite(min_d)) min_d = 0.0f;
-            float rel = 0.0f;
-#pragma unroll
-            for (int i = 0; i < NS; ++i) {
-                if (i < n) rel += (d[i] - min_d) * soft_grad[i];
-            }
-            if constexpr (GRADS) {
-#pragma unroll
-                for (int i = 0; i < NS; ++i) {
-                    if (i < n) grads[i] = soft_grad[i] * (1.0f - ((d[i] - min_d) - rel) / gamma);
-                }
-            }
-            return min_d + rel;
-        }
+        return min_dispatch_device(d, n, gamma, min_func, grads);
     }
 }
 
@@ -743,15 +667,6 @@ __device__ __forceinline__ int condition_index(bool partial_matching, const int6
     return find_condition(keys + static_cast<int64_t>(b) * count, count, static_cast<int64_t>(n) * M + m);
 }
 
-// Loops over the NS argument slots of a cell's minimum are fully unrolled for the register paths of local_min_t
-// (NS <= 8); the generic path (NS == MAX_STEPS) keeps them as loops.
-template <int NS>
-constexpr int slot_unroll() { return NS <= 8 ? NS : 1; }
-// Number of slots to loop over with S steps: all NS (a constant trip count) for the unrolled paths, S + 1 for
-// the generic one.
-template <int NS>
-__device__ __forceinline__ int slot_count(int S) { return NS <= 8 ? NS : S + 1; }
-
 // Local minimum of cell (n, m), read from global memory: returns D[n, m] and the gradients of the minimum
 // function with respect to its arguments (one per step, then the start condition).
 template <int MF, int NS>
@@ -772,7 +687,7 @@ __device__ __forceinline__ float ddtw_local_min(int b, int n, int m, const float
             d_dir[s] = i_start >= 0 ? c * start_weights[b * max_start + i_start] : INFINITY;
         }
     }
-    return local_min_t<MF, NS, true>(d_dir, S + 1, gamma, min_func, grads);
+    return local_min_t<MF, NS>(d_dir, S + 1, gamma, min_func, grads);
 }
 
 // Derivative of D[n, m] with respect to C[n, m], from the local gradients.
@@ -832,7 +747,6 @@ struct EdgeStrips {
     float* cols;
     int tile, tiles_N, tiles_M, max_a, max_b, N, M;
 
-    __device__ __forceinline__ bool fused() const { return enabled; }
     __device__ __forceinline__ int64_t row_index(int b, int n, int m) const {
         return ((static_cast<int64_t>(b) * tiles_N + n / tile) * max_a + n % tile) * M + m;
     }
@@ -922,7 +836,7 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
                     d_dir[s] = start_sh[i];
                 }
             }
-            *d_cell = local_min_t<MF, NS, false>(d_dir, S + 1, gamma, min_func, grads);
+            *d_cell = local_min_t<MF, NS>(d_dir, S + 1, gamma, min_func, grads);
         }
         __syncthreads();
     }
@@ -946,7 +860,7 @@ __global__ void ddtw_forward_tile_kernel(const float* __restrict__ C, float* __r
 // tile); it only combines E and K in shared memory. Phase 3 writes E of the tile to global memory.
 // Shared memory: R * (S + 1) floats with R = (tile + max_a) * (tile + max_b).
 //
-// Fused variant (strips.fused(), see EdgeStrips): phase 1 also keeps G of the tile cells (R * (S + 1) + tile^2
+// Fused variant (strips.enabled, see EdgeStrips): phase 1 also keeps G of the tile cells (R * (S + 1) + tile^2
 // floats of shared memory), and phase 3 writes grad_C = grad_output * E * G to the buffer E (0 for cells
 // outside the active lengths) and E of the tile's edge strips to strips, from which later tiles load their halo.
 // This saves the separate pass of ddtw_backward_finalize_kernel over the whole matrix.
@@ -963,7 +877,7 @@ __global__ void ddtw_backward_tile_kernel(float* __restrict__ E, EdgeStrips stri
     const int b = pos.b, n0 = pos.n0, m0 = pos.m0;
     const int len_N = list_N[b];
     const int len_M = list_M[b];
-    const bool fused = strips.fused();
+    const bool fused = strips.enabled;
     if (n0 >= len_N || m0 >= len_M) {  // uniform for the whole block
         if (fused) {  // no recursion here: grad_C = 0
             for (int i = threadIdx.x; i < tile * tile; i += blockDim.x) {
@@ -1085,10 +999,12 @@ __global__ void ddtw_forward_end_kernel(const float* __restrict__ C, const float
     }
 
     if (max_end <= MAX_STEPS) {
-        float val = 0.0f;
+        float d_end[MAX_STEPS];
         float end_grads[MAX_STEPS];
-        min_dispatch_device(&cost_end[b * max_end], max_end, gamma, min_func, &val, end_grads);
-        cost_out[b] = val;
+        for (int i = 0; i < max_end; ++i) {
+            d_end[i] = cost_end[b * max_end + i];
+        }
+        cost_out[b] = min_dispatch_device(d_end, max_end, gamma, min_func, end_grads);
         for (int i = 0; i < max_end; ++i) {
             grad_end[b * max_end + i] = end_grads[i];
         }
@@ -1638,8 +1554,7 @@ void check_lengths(const torch::Tensor& list_N, const torch::Tensor& list_M, int
     TORCH_CHECK(list_N.numel() == B && list_M.numel() == B, "list_N and list_M must have shape [B]");
 }
 
-// Lengths and boundary conditions as the kernels read them: contiguous int32. Any integer dtype is accepted
-// (int16 was required before, which limited the sequence lengths to 32767).
+// Lengths and boundary conditions as the kernels read them: contiguous int32. Any integer dtype is accepted.
 torch::Tensor as_index_tensor(const torch::Tensor& t) {
     return t.to(torch::kInt32).contiguous();
 }

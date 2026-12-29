@@ -94,6 +94,16 @@ def _softmin(values, gamma, grads):
 
 
 @njit(inline="always")
+def _finite_min(values):
+    """Minimum of values, or 0 if it is not finite."""
+    minimum = values[0]
+    for i in range(1, values.shape[0]):
+        if values[i] < minimum:
+            minimum = values[i]
+    return minimum if math.isfinite(minimum) else 0.0
+
+
+@njit(inline="always")
 def _smoothmin(values, gamma, grads):
     size = values.shape[0]
     for i in range(size):
@@ -102,12 +112,7 @@ def _smoothmin(values, gamma, grads):
 
     _softmin(values, gamma, grads)
     # weighted mean relative to the minimum: values[i] - value would cancel for large values
-    minimum = values[0]
-    for i in range(1, size):
-        if values[i] < minimum:
-            minimum = values[i]
-    if not math.isfinite(minimum):
-        minimum = 0.0
+    minimum = _finite_min(values)
     relative = 0.0
     for i in range(size):
         relative += (values[i] - minimum) * grads[i]
@@ -128,12 +133,7 @@ def _sparsemin(values, gamma, grads, sparsemin_sort_buffer):
 
     # shift by the minimum: sparsemin(v) = min(v) + sparsemin(v - min(v)) with the same gradients; without it,
     # -v / gamma is large while the projection threshold is of order 1 (cancellation)
-    minimum = values[0]
-    for i in range(1, size):
-        if values[i] < minimum:
-            minimum = values[i]
-    if not math.isfinite(minimum):
-        minimum = 0.0
+    minimum = _finite_min(values)
     for i in range(size):
         capped = min(values[i], 1.0e20) - minimum
         projected = -capped / gamma

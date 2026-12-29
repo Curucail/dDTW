@@ -55,7 +55,12 @@ def run(make_model, inputs, impl, store_debug=False, tile=None, dtype=torch.floa
     """
     backend = "cpu_numba" if impl == "numba" else "cuda_cpp"
     model = make_model(backend=backend, store_debug=store_debug, dtype_float=dtype)
-    core = {"tiled": TiledBackend, "untiled": _untiled_backend() if impl == "untiled" else None}.get(impl) or model.core
+    if impl == "tiled":
+        core = TiledBackend
+    elif impl == "untiled":
+        core = _untiled_backend()
+    else:
+        core = model.core
     captured = {}
 
     def compute(*args):
@@ -359,7 +364,7 @@ def test_batch_larger_than_grid_y_limit():
 
 @pytest.mark.parametrize("case", ["1x3x40000", "1x40000x3", "varlen", "subSDTW"])
 def test_sequences_longer_than_int16(case):
-    # lengths and boundary conditions are int32 (they were int16, which limited them to 32767)
+    # lengths and boundary conditions are int32 beyond the int16 range
     torch.manual_seed(16)
     if case == "subSDTW":
         make_model = functools.partial(subSDTW, gamma=0.5, normalization="none")
@@ -378,7 +383,7 @@ def test_sequences_longer_than_int16(case):
 
 
 def test_core_accepts_int16_index_tensors():
-    # callers of the autograd function that still pass int16 lengths and conditions get the same results
+    # callers of the autograd function that pass int16 lengths and conditions get the same results
     torch.manual_seed(17)
     B, N, M = 3, 40, 50
     C = torch.rand(B, N, M, device="cuda")

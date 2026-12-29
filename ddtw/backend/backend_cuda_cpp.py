@@ -171,6 +171,7 @@ class _backend_CUDA_CPP(Function):
         partial_matching=False,
     ):
         ext = get_extension()
+        ctx.min_func_id = _min_func_id(min_function)
         gamma_value = float(gamma.item())
         tile_size = int(_backend_CUDA_CPP.tile_size)
         ctx.tile_size = tile_size
@@ -179,7 +180,7 @@ class _backend_CUDA_CPP(Function):
 
         cost_out, D, start_keys, start_weights, end_keys, end_grads, G = ext.ddtw_forward(
             C,
-            _min_func_id(min_function),
+            ctx.min_func_id,
             gamma_value,
             step_sizes,
             W,
@@ -202,7 +203,6 @@ class _backend_CUDA_CPP(Function):
         ctx.step_sizes = step_sizes
         ctx.store_debug = store_debug
         # the backward pass recomputes the local gradients from C, D and W
-        ctx.min_function = _min_func_id(min_function)
         ctx.gamma = gamma_value
         ctx.save_for_backward(C.detach(), D, W, start_keys, start_weights, end_keys, end_grads)
 
@@ -229,7 +229,7 @@ class _backend_CUDA_CPP(Function):
             C,
             D,
             W,
-            ctx.min_function,
+            ctx.min_func_id,
             ctx.gamma,
             start_keys,
             start_weights,
