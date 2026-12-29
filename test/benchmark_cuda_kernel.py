@@ -4,9 +4,9 @@ Times forward and backward of the autograd function alone (no cost function), on
 with default steps and boundary conditions, and reports the peak GPU memory allocated during them (on top
 of C). The reference kernel supports min(N, M) <= 1024 only.
 
-    uv run python test/benchmark_cuda_kernel.py                          # default shapes
-    uv run python test/benchmark_cuda_kernel.py --shapes 1x4096x4096,32x1024x1024 --min-function hardmin
-    uv run python test/benchmark_cuda_kernel.py --tile 8 --out results.json
+    python test/benchmark_cuda_kernel.py                          # default shapes
+    python test/benchmark_cuda_kernel.py --shapes 1x4096x4096,32x1024x1024 --min-function hardmin
+    python test/benchmark_cuda_kernel.py --tile 8 --out results.json
 """
 
 import argparse
